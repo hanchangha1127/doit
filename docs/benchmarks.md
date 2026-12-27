@@ -56,6 +56,12 @@ The [held-out routing replay](../reports/cache-adaptive.json) used 21,130 synthe
 
 [Three-depth verification measurements](../reports/mtp3.json) contain three 80-token greedy requests per case, first MTP3, then MTP1, then MTP3 again on the same server. In the final counting run MTP3 used 20 target passes for 79 generated tokens after the first. MTP1 used 40. Generation rates for that pair were 18.55 and 9.61 tok/s. The repeated code test was 9.14 and 7.36 tok/s and the repeated prose test was 7.88 and 6.30 tok/s. The requests ran sequentially with different cache contents, while the drive was also verifying Flash. The code samples produced different output hashes at depths 1 and 3. Changing the verification batch can change floating-point results. These measurements do not establish bit-identical generation or a universal speedup.
 
+## KV and unload checks
+
+On Radeon 8060S, the native HIP FlashAttention path was checked against a separate reference at each tested cache precision. The largest observed absolute difference over dense, indexed and gathered tests was 2.15e-6. This compares attention implementations using the same cached values. It does not measure the quality loss of quantizing the original K/V vectors.
+
+An 80-token counting request with FP8 main K/V and BF16 draft K/V used 20 verification passes. The GPU served all 1,540 draft routes without MTP file reads. The associated dashboard screenshot is a short synthetic workload with predictable tokens. In a second unload test, approximately 33.56 GiB of PyTorch GPU allocations belonged to the worker. After unload the worker PID no longer existed, its OS GPU performance-counter records were gone and the HTTP process remained available. After transient host memory pressure, the RAM tier can now grow again as records leave GPU memory.
+
 ## Verification limits
 
 - Four reconstructed safetensors files matched the pinned upstream digests. File correctness and inference parity are different tests.

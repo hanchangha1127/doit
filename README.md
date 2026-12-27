@@ -76,6 +76,12 @@ The web chat displays streamed thinking in a collapsible section and adds a copy
 This test used a per-request Low override while the global selector stayed on Off.
 </details>
 
+<details>
+<summary>Settings example with FP8 for the main cache and BF16 for MTP</summary>
+
+<img src="docs/assets/settings.png" alt="MTP3 with FlashAttention and independent KV precision" width="385">
+</details>
+
 ## Monitor
 
 ![Monitor showing PP, TG, GPU activity, cache residency and session metrics](docs/assets/dashboard.png)

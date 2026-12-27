@@ -283,6 +283,14 @@ class ExpertCache:
             for _ in range(min(len(self.ram), int((5 * GIB - available) // STRIDE))):
                 self.pop_victim()
             self.ram_limit = len(self.ram)
+        elif self.auto:
+            # Recover after a transient memory spike without a second SSD warmup.
+            # Only allocate on actual eviction, at most 128 new slots per interval.
+            extra = min(128, max(0, int((available - 6 * GIB) // STRIDE)))
+            capacity = sum(
+                PER_LAYER - size for key, size in self.bank_sizes.items() if key in self.banks
+            )
+            self.ram_limit = min(capacity, len(self.ram) + extra)
         self.refresh_stats()
         self.stats["gpu_allocated"] = torch.cuda.memory_allocated()
 
@@ -402,6 +410,12 @@ class ExpertCache:
                         if row in previous:
                             if free:
                                 block = free.pop()
+                            elif len(self.ram) < self.ram_limit:
+                                try:
+                                    block = self._host_record()
+                                except (OSError, MemoryError):
+                                    self.ram_limit = len(self.ram)
+                                    break
                             elif self.ram:
                                 _, block = self.pop_victim()
                             else:

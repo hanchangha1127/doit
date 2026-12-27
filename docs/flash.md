@@ -17,6 +17,15 @@ The Flash profile uses a 2 MiB prefix for each file. The expert directory contai
 
 Six experts span two original source files. The converter maps their W1 and W2 pairs independently and stores each complete expert in one DT record. The verifier reconstructs the original source streams in their original order. All 13 reconstructed SHA-256 digests matched the published revision. This tests byte fidelity, not model execution.
 
+## Download the verified release
+
+The [public weights commit](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native/commit/f7210b17c22b5ad89fa785dbb9044859bf527c8a) contains three complete DT files and a verification report. The expert file is a single 221.61 GB file. For a preconverted download use the Hugging Face CLI from the project root.
+
+```bash
+hf download HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native --local-dir ../NemoChonk-Flash-422B-A24B-Preview-DT-Native
+python -m doit_dt.flash verify
+```
+
 ## CLI
 
 Run these commands in separate processes from the project root. Use a disk with room for the original 258.31 GB and the DT set. An additional full restore takes a further 258.31 GB. The converter only needs Python 3.12 and the standard library.
