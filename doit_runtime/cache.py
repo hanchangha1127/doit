@@ -13,7 +13,7 @@ import psutil
 import torch
 from .memory import headroom
 
-from doit_dt.format import STRIDE, LAYERS, PER_LAYER, MAIN_SLOTS, expert_offset, slot_of
+from doit_dt.format import FLASH, STRIDE, LAYERS, PER_LAYER, MAIN_SLOTS, expert_offset, slot_of
 from doit_dt.reader import Part
 from collections import OrderedDict
 
@@ -39,7 +39,11 @@ class ExpertCache:
         self.primed = None
         self.last_pressure = 0
         self.ring = [
-            torch.empty((max(64, min(capacity, 120)), STRIDE), dtype=torch.uint8, pin_memory=True)
+            torch.empty(
+                (24 if FLASH else max(64, min(capacity, 120)), STRIDE),
+                dtype=torch.uint8,
+                pin_memory=True,
+            )
             for _ in range(2)
         ]
         self.events = [None] * len(self.ring)
@@ -69,6 +73,8 @@ class ExpertCache:
     def warm(self, mtp, vision, slots=None):
         """Bulk load the most frequent experts first. Keep a separate host victim cache."""
         self.auto = slots is None
+        if FLASH:
+            return self._warm_flash(mtp, vision, slots)
         keys = ([DRAFT] if mtp else []) + list(MAIN)
         hist = json.loads(Path(__file__).with_name("warm.json").read_text())
         torch.cuda.empty_cache()
@@ -183,6 +189,103 @@ class ExpertCache:
             f"system available {psutil.virtual_memory().available / GIB:.2f} GiB",
             flush=True,
         )
+
+    def _warm_flash(self, mtp, vision, slots):
+        """Stream large main experts. Never use the Nano calibration on a Flash file."""
+        self.stats.update(phase="warming", load_pct=0)
+        torch.cuda.empty_cache()
+        free, _ = headroom(self.stats)
+        usable = max(0, min(free - 3.4 * GIB, psutil.virtual_memory().available - 6 * GIB))
+        records = min(int(usable // STRIDE), PER_LAYER * (len(MAIN) + int(mtp)))
+        if slots:
+            records = min(records, slots * (len(MAIN) + int(mtp)))
+        self.preload_bytes = 0
+        keys = ([DRAFT] if mtp else []) + list(MAIN)
+        while True:
+            drafts = min(PER_LAYER, records) if mtp else 0
+            remaining = records - drafts
+            self.bank_sizes = {
+                k: remaining // len(MAIN) + int(i < remaining % len(MAIN)) for i, k in enumerate(MAIN)
+            }
+            if mtp:
+                self.bank_sizes[DRAFT] = drafts
+            try:
+                for key in keys:
+                    self.ensure(key)
+                break
+            except torch.cuda.OutOfMemoryError:
+                if records == 0:
+                    raise
+                self.reset()
+                records = max(0, records - 64)
+        if drafts:
+            self._bulk(list(range(MAIN_SLOTS, MAIN_SLOTS + drafts)), self.banks[DRAFT])
+            self.tables[DRAFT].order.update((i, i) for i in range(drafts))
+            if drafts == PER_LAYER:
+                self.direct.add(DRAFT)
+        # Empty main slots fill on first use. Spending the budget on arbitrary
+        # experts with no Flash calibration would add latency without evidence of reuse.
+        self.capacity = remaining // len(MAIN)
+        self.ram_limit = min(
+            MAIN_SLOTS, max(0, int((psutil.virtual_memory().available - 6 * GIB) // STRIDE))
+        )
+        self.primed = (mtp, vision)
+        self.refresh_stats()
+        self.stats.update(
+            preloaded=drafts,
+            preload_bytes=self.preload_bytes,
+            load_pct=100,
+            cache_slots=self.capacity,
+            cache_capacity=records * STRIDE,
+            phase="idle",
+        )
+        print(
+            f"Flash: {drafts} draft experts resident, {remaining} main GPU slots, "
+            f"{self.ram_limit} host slots available on demand",
+            flush=True,
+        )
+
+    def flash_admission(self, layer, mtp, pairs, cold, ram):
+        key = (layer, mtp)
+        table = self.tables[key]
+        # Prefill uses counted popularity, decode emphasizes recent reuse.
+        candidates = sorted(cold, key=lambda i: (-len(pairs[i]), i))
+        count = max(10, self.ram_limit // len(MAIN))
+        admits = set(candidates[:count])
+        protected = {slot_of(layer, i, mtp) for i in ram}
+        for slot in protected:
+            self.ram.move_to_end(slot)
+        keep = set(sorted(pairs, key=lambda i: (-len(pairs[i]), i))[: table.capacity])
+
+        def retain(group, stage):
+            for j, i in enumerate(group):
+                slot = slot_of(layer, i, mtp)
+                if i in keep and i not in table.order:
+                    if len(table.order) < table.capacity:
+                        row = len(table.order)
+                    else:
+                        victim = next((k for k in table.order if k not in keep), None)
+                        if victim is None:
+                            continue
+                        row = table.order.pop(victim)
+                    self.banks[key][row].copy_(self.scratch[j], non_blocking=True)
+                    table.order[i] = row
+                    self.ram.pop(slot, None)
+                elif i in admits and self.ram_limit and slot not in self.ram:
+                    if len(self.ram) < self.ram_limit:
+                        try:
+                            buf = self._host_record()
+                        except (MemoryError, OSError):
+                            self.ram_limit = len(self.ram)
+                            continue
+                    else:
+                        if not self.ram or next(iter(self.ram)) in protected:
+                            continue
+                        _, buf = self.ram.popitem(last=False)
+                    buf.copy_(stage[j])
+                    self.ram[slot] = buf
+
+        return retain
 
     @staticmethod
     def _host_record():

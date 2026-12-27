@@ -1,4 +1,4 @@
-"""Local-only doit Nano service. No remote providers and no chat logs."""
+"""Local-only doit model service. No remote providers and no chat logs."""
 
 import argparse
 import asyncio
@@ -13,7 +13,8 @@ from aiohttp import web
 import psutil
 
 from doit_runtime.worker import DeviceProcess
-from doit_runtime.settings import CONTEXTS, KV_BITS, DEFAULTS, MODEL_ID, STATS
+from doit_runtime.catalog import discover, PROFILES
+from doit_runtime.settings import CONTEXTS, KV_BITS, DEFAULTS, STATS
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FOLDER = ROOT.parent / "NemoChonk-Nano-95B-A7B-Preview-DT-Native"
@@ -60,10 +61,18 @@ def options(requested, current):
 
 
 class Service:
-    def __init__(self, folder, slots, port, policy, tile=4096, expert_dir=None):
+    def __init__(
+        self, folder, slots, port, policy, tile=4096, expert_dir=None, flash_dir=None, initial=None
+    ):
         self.tile = tile
-        self.expert_dir = expert_dir or folder
-        self.folder, self.slots, self.port, self.policy = folder, slots, port, policy
+        self.catalog = discover(folder, expert_dir, flash_dir)
+        if initial and initial not in self.catalog:
+            raise ValueError(f"No installed DT set for {initial}")
+        selected = initial or next(
+            (k for k, i in self.catalog.items() if i.folder == folder), next(iter(self.catalog))
+        )
+        self.installation = self.catalog[selected]
+        self.slots, self.port, self.policy = slots, port, policy
         self.settings = dict(DEFAULTS)
         self.stats = dict.fromkeys(STATS, 0)
         self.stats.update(phase="loading", load_pct=0, error=None, gpu="", policy=policy)
@@ -76,7 +85,14 @@ class Service:
 
     def load(self):
         runner = DeviceProcess(
-            self.stats, self.folder, self.expert_dir, self.slots, self.policy, self.tile, self.settings
+            self.stats,
+            self.installation.folder,
+            self.installation.experts,
+            self.slots,
+            self.policy,
+            self.tile,
+            self.settings,
+            variant=PROFILES[self.installation.id][0],
         )
         try:
             runner.result()
@@ -135,7 +151,7 @@ class Service:
         try:
             await self.execute(self.load)
             self.stats.update(phase="idle")
-            print("Nano DT ready", flush=True)
+            print(f"{self.installation.label} DT ready", flush=True)
         except Exception as exc:
             traceback.print_exc()
             self.stats.update(phase="error", error=str(exc)[:500])
@@ -163,20 +179,23 @@ class Service:
             ready=self.loaded(),
             busy=self.busy,
             settings=self.settings,
-            model=MODEL_ID,
+            model=self.installation.id,
+            model_label=self.installation.label,
+            model_size=self.installation.size,
+            models=[m.public() for m in self.catalog.values()],
             context=self.settings["context"],
             cpu=psutil.cpu_percent(),
             ram_total=vm.total,
             ram_available=vm.available,
             uptime=int(time.time()) - self.created,
-            drive=self.folder.drive,
+            drive=self.installation.folder.drive,
         )
         return web.json_response(data)
 
     async def health(self, request):
         ok = self.loaded() and self.stats["phase"] != "error"
         return web.json_response(
-            {"status": "ok" if ok else self.stats["phase"], "model": MODEL_ID},
+            {"status": "ok" if ok else self.stats["phase"], "model": self.installation.id},
             status=200 if ok else 503,
         )
 
@@ -186,12 +205,14 @@ class Service:
                 "object": "list",
                 "data": [
                     {
-                        "id": MODEL_ID,
+                        "id": mid,
+                        "active": mid == self.installation.id and self.loaded(),
                         "object": "model",
                         "created": self.created,
                         "owned_by": "doit",
                         "context_window": self.settings["context"],
                     }
+                    for mid in self.catalog
                 ],
             }
         )
@@ -218,6 +239,16 @@ class Service:
                 self.stats["phase"] = "idle"
             self.busy = False
 
+    async def switch(self):
+        try:
+            if self.engine is not None:
+                await self.execute(self.release)
+            await self.boot()
+        except Exception as exc:
+            traceback.print_exc()
+            self.stats.update(phase="error", error=str(exc)[:500])
+            self.busy = False
+
     async def control(self, request):
         cmd = request.match_info["cmd"]
         if cmd == "cancel":
@@ -226,11 +257,22 @@ class Service:
             return web.json_response({"ok": True})
         if self.busy:
             return error("Engine busy", 409)
-        if cmd == "load" and not self.loaded():
+        if cmd == "load":
+            body = await request.json()
+            if not isinstance(body, dict):
+                return error("Expected a JSON object")
+            name = body.get("model", self.installation.id)
+            if not isinstance(name, str) or name not in self.catalog:
+                return error("Unknown model. See /v1/models", 404)
+            if self.busy:
+                return error("Engine busy", 409)
+            if self.loaded() and name == self.installation.id:
+                return web.json_response({"ok": True, "model": name})
             self.busy = True
-            if self.engine is not None:
-                await self.execute(self.release)
-            self.task = asyncio.create_task(self.boot())
+            self.stats.update(phase="unloading" if self.engine else "loading", error=None)
+            self.installation = self.catalog[name]
+            self.task = asyncio.create_task(self.switch())
+            return web.json_response({"ok": True, "model": name}, status=202)
         elif cmd == "unload" and self.engine is not None:
             self.busy = True
             try:
@@ -244,8 +286,12 @@ class Service:
         data = await request.json()
         if not isinstance(data, dict):
             return error("Expected a JSON object")
-        if data.get("model", MODEL_ID) != MODEL_ID:
-            return error("Unknown model. Use " + MODEL_ID, 404)
+        if data.get("model", self.installation.id) != self.installation.id:
+            return error(
+                "Select the requested model with /api/load first. Current model: "
+                + self.installation.id,
+                404,
+            )
         if data.get("n", 1) != 1 or data.get("tools") or data.get("stop") or data.get("logprobs"):
             return error("Only a single plain chat completion is supported")
         if not isinstance(data.get("stream_options", {}), dict):
@@ -257,7 +303,7 @@ class Service:
         if not isinstance(stream, bool):
             return error("stream must be boolean")
         if not self.loaded():
-            return error("Nano is not loaded. See /api/status", 503)
+            return error(f"{self.installation.label} is not loaded. See /api/status", 503)
         if self.busy:
             return error("One session at a time. Retry after the current request.", 429)
         self.busy = True
@@ -269,7 +315,7 @@ class Service:
         chunks = asyncio.Queue()
         rid = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
-        base = dict(id=rid, model=MODEL_ID, created=created)
+        base = dict(id=rid, model=self.installation.id, created=created)
 
         def emit(delta):
             loop.call_soon_threadsafe(chunks.put_nowait, delta)
@@ -444,6 +490,8 @@ if __name__ == "__main__":
         choices=(64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 4096),
         default=4096,
     )
+    ap.add_argument("--model", choices=tuple(PROFILES))
+    ap.add_argument("--flash-dir", type=Path)
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--settings-file", type=Path, help="Optional session settings JSON")
     args = ap.parse_args()
@@ -459,6 +507,8 @@ if __name__ == "__main__":
         args.policy,
         args.prefill_chunk,
         args.expert_dir.resolve() if args.expert_dir else None,
+        args.flash_dir.resolve() if args.flash_dir else None,
+        args.model,
     )
     if args.settings_file:
         service.settings = options(

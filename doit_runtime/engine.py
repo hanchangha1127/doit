@@ -4,7 +4,8 @@ import gc
 import psutil
 import torch
 from .memory import headroom
-from .model import Nano
+from .model import Decoder
+from doit_dt.format import FLASH, STRIDE, BASE, filename
 
 
 class Engine:
@@ -27,11 +28,12 @@ class Engine:
     @torch.inference_mode()
     def load(self):
         torch.set_num_threads(max(1, min(6, psutil.cpu_count(logical=False) or 4)))
-        print("Loading Nano core and compiling GPU kernels...", flush=True)
-        print(f"Expert source: {self.expert_dir / 'nano-experts.dt'}", flush=True)
+        print("Loading " + BASE["architecture"] + " core and compiling GPU kernels...", flush=True)
+        self.stats["expert_stride"] = STRIDE
+        print(f"Expert source: {self.expert_dir / filename('experts')}", flush=True)
         self.stats["expert_drive"] = self.expert_dir.anchor.rstrip("/\\") or "/"
-        model = Nano(self.folder, self.stats, self.slots or 128, expert_dir=self.expert_dir)
-        model.tile = self.tile
+        model = Decoder(self.folder, self.stats, self.slots or 128, expert_dir=self.expert_dir)
+        model.tile = min(512, self.tile) if FLASH else self.tile
         try:
             model.options(
                 self.settings["mtp"],
@@ -41,7 +43,7 @@ class Engine:
             )
             model.cache.policy = self.policy
             model.cache.warm(self.settings["mtp"], self.settings["vision"], self.slots or None)
-            model.chunk = min(12, min(model.cache.bank_sizes.values()) // 10)
+            model.chunk = 8 if FLASH else min(12, min(model.cache.bank_sizes.values()) // 10)
         except BaseException:
             model.cache.close()
             raise
@@ -53,6 +55,8 @@ class Engine:
     def change(self, new):
         if self.engine.cache.primed != (new["mtp"], new["vision"]):
             cache = self.engine.cache
+            if FLASH:
+                cache.reset()
             if new["mtp"] and (0, True) not in cache.bank_sizes:
                 cache.reset()
             if new["vision"] and self.engine.vision is None:
@@ -67,7 +71,7 @@ class Engine:
             torch.cuda.empty_cache()
             if not cache.banks:
                 cache.warm(new["mtp"], new["vision"], self.slots or None)
-                self.engine.chunk = min(12, min(cache.bank_sizes.values()) // 10)
+                self.engine.chunk = 8 if FLASH else min(12, min(cache.bank_sizes.values()) // 10)
             else:
                 cache.restore_capacity(new["mtp"], new["vision"])
         torch.cuda.empty_cache()

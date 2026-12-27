@@ -9,8 +9,13 @@ from .settings import STATS
 from .metrics import Monitor
 
 
-def _worker(conn, stop, args):
+def _worker(conn, stop, args, variant):
     import signal
+    import doit_dt
+
+    if variant not in ("nano", "flash"):
+        raise ValueError("Unrecognized model variant")
+    doit_dt._variant = variant
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     stats = dict.fromkeys(STATS, 0)
@@ -96,14 +101,17 @@ def _worker(conn, stop, args):
 
 
 class DeviceProcess:
-    def __init__(self, stats, *args):
+    def __init__(self, stats, *args, variant="nano"):
         ctx = mp.get_context("spawn")
         self.stop = ctx.Event()
         self.stats = stats
         self.conn, end = ctx.Pipe()
         self.responses = queue.Queue()
         self.proc = ctx.Process(
-            name="doit-nano-gpu", target=_worker, args=(end, self.stop, args), daemon=True
+            name=f"doit-{variant}-gpu",
+            target=_worker,
+            args=(end, self.stop, args, variant),
+            daemon=True,
         )
         self.proc.start()
         end.close()

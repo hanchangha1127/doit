@@ -64,7 +64,9 @@ class History:
             length = min(self.n - base, PAGE)
             if length <= 0:
                 break
-            raw = (query.flatten(0, 1) @ idx[:length].T).float().view(len(query), 4, length)
+            raw = (
+                (query.flatten(0, 1) @ idx[:length].T).float().view(len(query), query.shape[1], length)
+            )
             score = (raw.relu() * weight[:, :, None]).sum(1)
             mask = torch.arange(base, base + length, device=query.device)[None, :] >= ends[:, None]
             score.masked_fill_(mask, -torch.inf)
@@ -148,8 +150,8 @@ def attend(x, q, k, v, w, prev):
     if prev.bits != bits:
         raise ValueError("Cannot share a prefix across KV formats")
     history = prev.extend(k, v, index)
-    query = proj(ln(x, "q_input_norm"), "wq_b").view(-1, 4, 128)
-    weights = proj(x, "weights_proj").float() / math.sqrt(128 * 4)
+    query = proj(ln(x, "q_input_norm"), "wq_b").view(len(x), -1, 128)
+    weights = proj(x, "weights_proj").float() / math.sqrt(128 * query.shape[1])
     answers = []
     for start in range(0, len(x), 24):
         sl = slice(start, start + 24)

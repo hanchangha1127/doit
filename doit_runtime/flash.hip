@@ -1,4 +1,4 @@
-// Native, tiled FlashAttention for Nano's NoPE MQA. 16 heads share the K/V
+// Native, tiled FlashAttention for NoPE MQA. All query heads share the K/V
 // rows. Each workgroup reduces a sequence of 32-key tiles with online softmax.
 // No attention matrix or expanded KV cache is written to global memory.
 __device__ __forceinline__ float as_bf(const unsigned char *p,int i){
@@ -61,7 +61,7 @@ __device__ __forceinline__ void attention_body(
     const int* ids, float* output, int queries, int columns, int step, int mode){
     // mode 0 = dense, bottom-right causal alignment. 1 = indexed page.
     // mode 2 = gathered pages packed in query order, ids mark invalid entries.
-    const int t=blockIdx.x/16;
+    const int t=blockIdx.x/DT_MQA_HEADS;
     const int chan=threadIdx.x, lane=chan%32, wave=chan/32;
     const int length=mode ? columns : columns-queries+t+1;
     const float* q=query+blockIdx.x*256;

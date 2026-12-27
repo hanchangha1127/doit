@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/assets/doit.png" alt="doit" width="310"></p>
 
 <h1 align="center">doit</h1>
-<p align="center">Local inference for Mistral 5 Nano on AMD GPUs with SSD-backed experts.</p>
+<p align="center">Local inference for Mistral 5 Nano and Flash on AMD GPUs with SSD-backed experts.</p>
 
 <p align="center">
   <a href="https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native">Nano on Hugging Face</a> · <a href="https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native">Flash on Hugging Face</a> · <a href="docs/download.md">Download</a> ·
@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs the Nano 95B preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
+doit runs each preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
@@ -20,7 +20,7 @@ doit runs the Nano 95B preview from three native `.dt` files. The engine preload
 ## Model downloads
 
 - **[Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main)** · all three verified files, 63.33 GB. [Checksums](reports/nano-native.json).
-- **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · [Conversion and restore instructions](docs/flash.md) · [77,432 verified tensors](reports/flash-native.json). The inference runtime currently supports Nano.
+- **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · [Conversion and restore instructions](docs/flash.md) · [77,432 verified tensors](reports/flash-native.json). Experimental Flash text inference is available. Read the [memory and speed notes](docs/flash.md) before switching.
 - The original Nano weights can also be downloaded and converted locally with the commands below.
 
 ## Quick start
@@ -46,6 +46,10 @@ bash run.sh --prepare
 The first preparation downloads 63.33 GB from the [official Nano repository](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18), converts the weights locally, and verifies the reconstructed source files. Allow at least 130 GB of free disk space. For later starts, use `.\run.ps1` or `bash run.sh` without the preparation flag.
 
 Open [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monitor) after the terminal reports **Nano DT ready**. At startup, use the terminal for preload progress. A model unload button is available on Monitor.
+
+## Model switching
+
+The application discovers complete, validated DT profiles in sibling folders. Select **Nano** or **Flash** from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
 
 ## Local API
 
@@ -93,7 +97,7 @@ PP measures uncached prompt processing. TG measures generated tokens after the f
 - The converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
 - The runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
 - The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
-- Flash inference and new Q3, Q2 and Q1 weight conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
+- Flash text generation has been smoke-tested on a 64 GiB Windows APU. Flash vision and long-context quality have not been validated. Q3, Q2 and Q1 weight conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
 
 ## License and attribution
 

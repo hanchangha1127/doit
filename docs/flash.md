@@ -2,7 +2,13 @@
 
 [Model repository](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native) · [Conversion report](../reports/flash-native.json) · [Original weights and license](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/5941d164b2d55751022d52304750b9878eafac29)
 
-Flash is supported by the conversion, inspection, verification and restore tools. The current inference runtime is Nano-specific. Flash requires different projection dimensions, router bias placement and kernel layouts.
+The runtime supports an experimental Flash text path. A fresh process reads the Flash profile, selects the 40-head GDP and 32-head MQA kernels, and uses the model's logit-space router bias. It maps input embeddings by token, prioritizes MTP on GPU and streams nonresident main experts from the SSD.
+
+## Memory and speed
+
+The 64 GiB Windows test machine loaded all 512 draft experts. A 26-token prompt asking for 2 + 2 returned 4 after 40.34 seconds to the first token. A separate 31-token counting prompt generated eight tokens in 57.95 seconds including prefill. The target verified all five draft candidates, including the third position. All 380 draft routes were GPU hits, with no MTP file reads. Main experts still incurred substantial SSD traffic. These are short functional checks with FP8 main K/V, BF16 MTP K/V and an external SSD. Do not infer long-context, multimodal or production performance from them.
+
+With both DT folders beside the project, run `python server.py --model doit-flash` or use the dropdown to switch from Nano. A non-default folder can be specified with `--flash-dir PATH`. To run the small GPU kernel comparison without a running model server, use `python validate_flash_gpu.py --model-dir PATH`.
 
 ## Verified payload
 

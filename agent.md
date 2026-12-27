@@ -1,6 +1,6 @@
 # doit operator guide
 
-This guide covers Windows PowerShell and Ubuntu Bash. Run commands from the repository root. The website and local API use the same process and the same Nano model. Model preparation works with the Python standard library. Inference additionally requires PyTorch for ROCm, HIP RTC and the packages in `requirements.txt`.
+This guide covers Windows PowerShell and Ubuntu Bash. Run commands from the repository root. The website and local API share the same selected model. Its HIP state belongs to an isolated GPU worker. Model preparation works with the Python standard library. Inference additionally requires PyTorch for ROCm, HIP RTC and the packages in `requirements.txt`.
 
 ## 1. Check the host
 
@@ -92,7 +92,7 @@ For a local preference with the default model directory, put `{"expert_dir":"C:/
 
 The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch reservations. Monitor separates device tensors from dedicated and shared GPU memory used by the process. These counters overlap. Do not add them together to estimate free RAM.
 
-**Startup order.** The worker opens the DT files, compiles the HIP kernels, loads text and MTP tensors, and populates expert caches. The web server binds to `127.0.0.1` only after the preload succeeds. Wait for `Nano DT ready`. If startup fails, read the first exception in the terminal. The address is intentionally unavailable while loading.
+**Startup order.** The worker opens the DT files, compiles the HIP kernels, loads text and MTP tensors, and populates expert caches. The web server binds to `127.0.0.1` only after the preload succeeds. Wait for the selected model's `DT ready` message. If startup fails, read the first exception in the terminal. The address is intentionally unavailable while loading.
 
 - [Chat](http://127.0.0.1:8080/chat) has a message composer, a Thinking menu, and no example prompts.
 - [Monitor](http://127.0.0.1:8080/monitor) shows PP, TG, GPU activity, memory, file-read requests, expert hits, MTP acceptance and token counts. Switching tabs within the app keeps the conversation in memory. Reloading the page clears the UI conversation.
@@ -107,7 +107,7 @@ The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch
 
 ## 5. Call the local API
 
-The base URL is `http://127.0.0.1:8080/v1` and the model ID is `doit-nano`. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.
+The base URL is `http://127.0.0.1:8080/v1`. The default ID is `doit-nano`. Select `doit-flash` for the experimental Flash runtime. `/v1/models` lists installed profiles and marks the active one. Include the active ID in chat requests. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/health
@@ -139,7 +139,7 @@ Defaults are `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The caller can ov
 | `/api/status` | GET | Live metrics and settings |
 | `/api/settings` | POST | Partial JSON update, e.g. `{"context":131072,"vision":false,"mtp":true,"mtp_depth":3,"kv_bits":8,"flash_attention":true,"thinking":"high"}` |
 | `/api/cancel` | POST | Stop an active generation at a safe boundary |
-| `/api/unload`, `/api/load` | POST | Release or reload the runtime |
+| `/api/unload`, `/api/load` | POST | Release or reload. The load body can also select a model by ID, for example `{"model":"doit-flash"}` |
 
 Use `Content-Type: application/json` and `{}` for control POSTs. Settings changes during a generation are rejected. The server uses the same settings for all local clients.
 
@@ -149,4 +149,4 @@ Run `python -m unittest discover -s tests -v` with the runtime environment. For 
 
 ## 7. Publishing
 
-Run `python source_archive.py ../doit-source.zip` with an unused output name to create a portable bundle. The archive is built from an explicit allow list and checked for CRC errors. The source archive excludes model payloads, temporary files, virtual environments and raw traces. Keep the model folders outside the source repository. The README points to the download page and the pinned Hugging Face revision. [Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native) is available. For future model releases, include all three verified files together with the original license, attribution, source revision, conversion settings and checksums. Publish model and code separately. Flash conversion, verification and restoration are supported through [the Flash CLI](docs/flash.md). There is no Flash inference or Q3/Q2/Q1 weight conversion in this build.
+Run `python source_archive.py ../doit-source.zip` with an unused output name to create a portable bundle. The archive is built from an explicit allow list and checked for CRC errors. The source archive excludes model payloads, temporary files, virtual environments and raw traces. Keep the model folders outside the source repository. The README points to the download page and the pinned Hugging Face revision. [Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native) is available. For future model releases, include all three verified files together with the original license, attribution, source revision, conversion settings and checksums. Publish model and code separately. Flash conversion, verification and restoration are supported through [the Flash CLI](docs/flash.md). Flash text inference is experimental. Q3/Q2/Q1 weight conversions are outside this build.

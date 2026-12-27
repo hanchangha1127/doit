@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 import torch
-from doit_dt.format import STRIDE, slot_of
+from doit_dt.format import STRIDE, slot_of, FLASH
 
 
 def group_plan(cache, layer, ids, mtp, latent, kernel):
@@ -28,7 +28,7 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     cache.record_routes(mtp, n, sum(len(pairs[i]) for i in local), len(ram), len(cold))
     stats["group_savings"] += n - len(pairs)
     values = latent.float().contiguous()
-    result = values.new_empty((n, 768))
+    result = values.new_empty((n, values.shape[-1]))
     width = min(96, len(cache.ring[0]))
     if not hasattr(cache, "scratch"):
         cache.scratch = torch.empty((width, STRIDE), device="cuda", dtype=torch.uint8)
@@ -36,6 +36,8 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     groups = [cold[i : i + width] for i in range(0, len(cold), width)] + [
         ram[i : i + width] for i in range(0, len(ram), width)
     ]
+    if FLASH:
+        retain = cache.flash_admission(layer, mtp, pairs, cold, ram)
 
     def submit(batch):
         ring = cache.turn % 2
@@ -96,8 +98,10 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
             cache.scratch[: len(batch)].copy_(stage, non_blocking=True)
             cache.events[ring] = torch.cuda.current_stream().record_event()
             apply(cache.scratch, batch, False)
+            if FLASH:
+                retain(batch, stage)
             if j + 2 < len(groups):
                 pending.append(submit(groups[j + 2]))
-        return result.view(-1, 10, 768)
+        return result.view(-1, 10, values.shape[-1])
 
     return run

@@ -1,4 +1,4 @@
-"""Single-session Nano decoder. BF16 projections, FP32 state, native packed MXFP4."""
+"""Single-session Mistral 5 decoder. BF16 projections, FP32 state, native packed MXFP4."""
 
 import json
 import math
@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 
 from doit_dt.reader import Part
+from doit_dt.format import FLASH, BASE
+import numpy as np
 from .cache import ExpertCache
 from .prefix import PrefixCache
 from .prefill import group_plan
@@ -18,6 +20,8 @@ from .kv import KV_BITS, row_bytes, FORMATS
 
 BF = torch.bfloat16
 MAX_SEQ = max(CONTEXTS)
+GDP_HEADS = 40 if FLASH else 24
+MQA_HEADS = 32 if FLASH else 16
 
 
 def norm(x, weight, eps=1e-5):
@@ -46,26 +50,29 @@ def write_streams(r, w, key, x):
 
 
 def mqa(x, w, prev):
-    q, k, v = F.linear(x, w["_qkv"]).split((4096, 256, 256), -1)
-    q = q.reshape(-1, 16, 256).float()
+    q, k, v = F.linear(x, w["_qkv"]).split((MQA_HEADS * 256, 256, 256), -1)
+    q = q.reshape(-1, MQA_HEADS, 256).float()
     out, record = attend(x, q, k, v, w, prev)
     return project(out, w, "attention.wo").float(), record
 
 
 def gdp(x, w, prev, checkpoint, kernel=None):
     length = len(x)
-    projections, gate = F.linear(x, w["_qkv"]).split((16896, 1536), -1)
+    heads = GDP_HEADS
+    projections, gate = F.linear(x, w["_qkv"]).split((heads * 704, heads * 64), -1)
     prior = prev[0] if prev else projections.new_zeros((3, projections.shape[1]))
     joined = torch.cat((prior, projections))
     conv = joined.float().unfold(0, 4, 1)
-    q, k, v = F.silu((conv * w["_conv"]).sum(-1)).split([3072, 9216, 4608], -1)
-    q = F.normalize(q.view(length, 24, 128), dim=-1, eps=1e-6) / math.sqrt(128)
-    k = F.normalize(k.view(length, 24, 3, 128), dim=-1, eps=1e-6)
-    v = v.view(length, 24, 3, 64)
-    beta, delta = F.linear(x, w["_beta_decay"]).float().split((72, 24), -1)
-    beta = beta.reshape(length, 24, 3).sigmoid()
+    q, k, v = F.silu((conv * w["_conv"]).sum(-1)).split([heads * 128, heads * 384, heads * 192], -1)
+    q = F.normalize(q.view(length, heads, 128), dim=-1, eps=1e-6) / math.sqrt(128)
+    k = F.normalize(k.view(length, heads, 3, 128), dim=-1, eps=1e-6)
+    v = v.view(length, heads, 3, 64)
+    beta, delta = F.linear(x, w["_beta_decay"]).float().split((heads * 3, heads), -1)
+    beta = beta.reshape(length, heads, 3).sigmoid()
     decay = torch.exp(-w["_expA"] * F.softplus(delta + w["attention.decay.dt_bias"].float()))
-    s = prev[1] if prev else q.new_zeros((24, 128, 64))
+    if FLASH:
+        decay = decay.clamp_min(math.exp(-20.0))
+    s = prev[1] if prev else q.new_zeros((heads, 128, 64))
     ys = []
     saved = []
     fused = kernel is not None
@@ -83,8 +90,8 @@ def gdp(x, w, prev, checkpoint, kernel=None):
         ys.append((s * q[t, :, :, None]).sum(1))
         if checkpoint and t < length - 1:
             saved.append((joined[t + 1 : t + 4], s))
-    y = (batch if fused else torch.stack(ys)) * F.silu(gate.float()).view(length, 24, 64)
-    out = norm(y, w["attention.o_norm.weight"].view(24, 64)).flatten(1)
+    y = (batch if fused else torch.stack(ys)) * F.silu(gate.float()).view(length, heads, 64)
+    out = norm(y, w["attention.o_norm.weight"].view(heads, 64)).flatten(1)
     return (
         project(out, w, "attention.wo").float(),
         (joined[-3:].clone() if length > 4 else joined[-3:], s),
@@ -94,6 +101,24 @@ def gdp(x, w, prev, checkpoint, kernel=None):
 
 def load_tensors(part, region, callback=None):
     weights = {}
+    # The 2.75 GiB Flash input table is read by token ID. Keep the output projection on GPU.
+    # Build the packed QKV destination directly to avoid a second copy at load time.
+    fused = {}
+    if FLASH:
+        descs = part.meta["tensors"]
+        for key, spec in descs.items():
+            if spec["region"] != region or not key.endswith(".attention.wq.weight"):
+                continue
+            prefix = key.removesuffix("wq.weight")
+            members = [
+                prefix + n + ".weight"
+                for n in ("wq", "wk", "wv", "wo_gate")
+                if prefix + n + ".weight" in descs
+            ]
+            sizes = [descs[n]["shape"][0] for n in members]
+            fused.update(
+                {name: (prefix + "_packed", sizes, index) for index, name in enumerate(members)}
+            )
     items = sorted(part.meta["tensors"].items(), key=lambda item: item[1]["offset"])
     for name, spec in items:
         if spec["region"] != region:
@@ -104,7 +129,18 @@ def load_tensors(part, region, callback=None):
             continue
         dtype = {"BF16": BF, "F32": torch.float32}[spec["dtype"]]
         # Limit host memory even for the two 1.5-GiB embedding matrices.
-        dest = torch.empty(spec["shape"], dtype=dtype, device="cuda")
+        if FLASH and name == "tok_embeddings.weight":
+            weights[name] = np.memmap(
+                part.path, dtype=np.uint16, mode="r", offset=spec["offset"], shape=tuple(spec["shape"])
+            )
+            continue
+        if name in fused:
+            key, sizes, j = fused[name]
+            if key not in weights:
+                weights[key] = torch.empty((sum(sizes), spec["shape"][1]), dtype=dtype, device="cuda")
+            dest = weights[key].narrow(0, sum(sizes[:j]), sizes[j])
+        else:
+            dest = torch.empty(spec["shape"], dtype=dtype, device="cuda")
         raw = dest.reshape(-1).view(torch.uint8)
         import hashlib
 
@@ -117,7 +153,8 @@ def load_tensors(part, region, callback=None):
             dst.copy_(torch.frombuffer(block, dtype=torch.uint8))
         if digest.hexdigest() != spec["sha256"]:
             raise IOError("Invalid tensor checksum " + name)
-        weights[name] = dest
+        if name not in fused:
+            weights[name] = dest
     return weights
 
 
@@ -131,7 +168,11 @@ def pack_block(w, kind):
     if kind == "M":
         names.append("wo_gate")
         w["_beta_decay"] = torch.cat([w.pop("attention.w_" + n + ".weight") for n in ("beta", "decay")])
-    w["_qkv"] = torch.cat([w.pop("attention." + n + ".weight") for n in names])
+    w["_qkv"] = (
+        w.pop("attention._packed")
+        if FLASH
+        else torch.cat([w.pop("attention." + n + ".weight") for n in names])
+    )
     if "gate.weight" in w:
         w["gate.weight"] = w["gate.weight"].float()
     for key in list(w):
@@ -145,7 +186,7 @@ def pack_block(w, kind):
             )
 
 
-class Nano:
+class Decoder:
     def __init__(self, folder, stats, capacity=128, expert_dir=None):
         from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
@@ -169,6 +210,12 @@ class Nano:
                 self.tokenizer = MistralTokenizer.from_file(path)
             cfg = json.loads(part.get("params.json", "assets"))
             self.pattern = cfg["hybrid_layer_pattern"]
+            self.stats.update(model_arch=part.meta["architecture"], dt_profile=part.meta["profile"])
+            if (
+                part.meta["architecture"] != BASE["architecture"]
+                or cfg["gdp"]["n_qk_heads"] != GDP_HEADS
+            ):
+                raise ValueError("Wrong model profile")
             self.w = load_tensors(part, "text", lambda pct: stats.update(load_pct=int(100 * pct)))
         self.blocks = []
         self.w["wide_residual_readout.coeff"] = (
@@ -246,8 +293,9 @@ class Nano:
         )
 
     def plan_moe(self, x, w, layer, mtp=False):
-        scores = F.linear(x.float(), w["gate.weight"]).sigmoid()
-        ids = (scores + w["router_biases"]).topk(10, -1).indices
+        logits = F.linear(x.float(), w["gate.weight"])
+        scores = logits.sigmoid()
+        ids = ((logits if FLASH else scores) + w["router_biases"]).topk(10, -1).indices
         probs = scores.gather(1, ids)
         probs = (3.16 * probs / probs.sum(-1, keepdim=True)).unsqueeze(-1)
         latent = project(x, w, "routed_expert_down_proj")
@@ -309,17 +357,25 @@ class Nano:
         e = norm(embedding, w["mtp_norm_e.weight"])
         h = norm(hidden, w["mtp_norm_h.weight"])
         x = project(torch.cat([e, h], 1), w, "mtp_linear")
-        work = self.plan_moe(norm(x, w["shortcut_moe_pre_norm.weight"]), w, 0, True)
+        work = None if FLASH else self.plan_moe(norm(x, w["shortcut_moe_pre_norm.weight"]), w, 0, True)
         a, kv = mqa(norm(x, w["attention_norm.weight"]), w, prev)
         r = x.float() + a
-        return norm(
-            r + dense(norm(r, w["ffn_norm.weight"]), w, "shared_experts") + work(), w["mtp_norm.weight"]
-        ), kv
+        ff = norm(r, w["ffn_norm.weight"])
+        if work is None:
+            work = self.plan_moe(ff, w, 0, True)
+        return norm(r + dense(ff, w, "shared_experts") + work(), w["mtp_norm.weight"]), kv
 
     def embed(self, ids):
+        if FLASH:
+            rows = self.w["tok_embeddings.weight"][np.asarray(ids, dtype=np.int64)]
+            return torch.from_numpy(rows).view(BF).to("cuda")
         return F.embedding(
             torch.as_tensor(ids, dtype=torch.long, device="cuda"), self.w["tok_embeddings.weight"]
         )
 
     def logits(self, h):
         return project(h, self.w, "output").float()
+
+
+# Original name kept for the standalone Nano benchmark.
+Nano = Decoder

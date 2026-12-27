@@ -1,5 +1,10 @@
 // One RDNA wave32 reduces one output row. Packed E2M1 low nibble comes first.
 // Expert slots are copied directly from the DT file; no expanded weight buffer.
+// Both projections use the same number of packed bytes and one scale per 32 values.
+static_assert(DT_PACKED_W == DT_HIDDEN * DT_LATENT / 2 &&
+              DT_HALF == DT_PACKED_W + DT_HIDDEN * DT_LATENT / 32 &&
+              DT_STRIDE == 2 * DT_HALF, "Inconsistent DT expert layout");
+
 __device__ __constant__ float decode4[16] = {
   0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f
 };
@@ -9,11 +14,11 @@ extern "C" __global__ void expert_linear(
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x % 32;
   const int pair = blockIdx.y;
-  const int k = second ? 4096 : 768;
-  const int width = second ? 768 : 4096;
-  const unsigned char* rec = bank + (long long)slots[pair]*3342336 + (second ? 1671168 : 0);
+  const int k = second ? DT_HIDDEN : DT_LATENT;
+  const int width = second ? DT_LATENT : DT_HIDDEN;
+  const unsigned char* rec = bank + (long long)slots[pair]*DT_STRIDE + (second ? DT_HALF : 0);
   const unsigned* words = (const unsigned*)(rec + row*(k/2));
-  const unsigned char* sc = rec + 1572864 + row*(k/32);
+  const unsigned char* sc = rec + DT_PACKED_W + row*(k/32);
   const float* v = x + (mode ? pair : pair/10)*k;
   float sum = 0;
   for (int j=lane; j<k/8; j+=32) {
@@ -47,10 +52,11 @@ extern "C" __global__ void expert_four(
   int lane = threadIdx.x % 32;
   const int* span = spans + blockIdx.y*3;
   int start=span[1], count=span[2];
-  int k=second?4096:768, width=second?768:4096;
-  const unsigned char* rec = bank + (long long)span[0]*3342336 + (second?1671168:0);
+  const int k = second ? DT_HIDDEN : DT_LATENT;
+  const int width = second ? DT_LATENT : DT_HIDDEN;
+  const unsigned char* rec = bank + (long long)span[0]*DT_STRIDE + (second ? DT_HALF : 0);
   const unsigned* words = (const unsigned*)(rec + row*(k/2));
-  const unsigned char* sc = rec + 1572864 + row*(k/32);
+  const unsigned char* sc = rec + DT_PACKED_W + row*(k/32);
   float sums[4]={0,0,0,0};
   for(int j=lane; j<k/8; j+=32){
     unsigned b=words[j];
@@ -97,7 +103,7 @@ extern "C" __global__ void gdp_batch(
   #pragma unroll
   for(int a=0;a<4;a++) s[a] = previous[state+a*2048];
   for(int t=0;t<n;t++){
-    int h = t*24+head;
+    int h = t*DT_GDP_HEADS+head;
     #pragma unroll
     for(int a=0;a<4;a++) s[a]*=decay[h];
     #pragma unroll
@@ -124,7 +130,7 @@ extern "C" __global__ void gdp_batch(
     // Short verification batches retain a state per accepted input. For a long
     // prompt the only state stored is the last one, independent of prompt length.
     if (capture || t == n-1) {
-      const int dst = (capture ? t*24*8192 : 0) + state;
+      const int dst = (capture ? t*DT_GDP_HEADS*8192 : 0) + state;
       #pragma unroll
       for(int a=0;a<4;a++) next[dst+a*2048]=s[a];
     }

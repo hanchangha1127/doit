@@ -38,6 +38,16 @@ def runtime_libraries():
 
 class Wave32:
     def __init__(self):
+        # The worker selects its DT profile before constructing the kernels.
+        # W1 and W2 row counts are the two output widths in the packed record.
+        from doit_dt.format import COMPONENTS, FLASH, STRIDE
+
+        self._hidden = COMPONENTS[0][1][0]
+        self._latent = COMPONENTS[2][1][0]
+        self._stride = STRIDE
+        self._gdp_heads = 40 if FLASH else 24
+        self._mqa_heads = 32 if FLASH else 16
+
         props = torch.cuda.get_device_properties(0)
         arch = props.gcnArchName.split(":")[0]
         if not arch.startswith(("gfx11", "gfx12")):
@@ -53,7 +63,17 @@ class Wave32:
             "hiprtcCreateProgram",
         )
         try:
-            args = [b"--gpu-architecture=" + arch.encode(), b"-O3"]
+            args = [
+                b"--gpu-architecture=" + arch.encode(),
+                b"-O3",
+                f"-DDT_HIDDEN={self._hidden}".encode(),
+                f"-DDT_LATENT={self._latent}".encode(),
+                f"-DDT_STRIDE={self._stride}".encode(),
+                f"-DDT_PACKED_W={COMPONENTS[1][2]}".encode(),
+                f"-DDT_HALF={COMPONENTS[2][2]}".encode(),
+                f"-DDT_GDP_HEADS={self._gdp_heads}".encode(),
+                f"-DDT_MQA_HEADS={self._mqa_heads}".encode(),
+            ]
             status = rtc.hiprtcCompileProgram(prog, len(args), (c.c_char_p * len(args))(*args))
             n = S()
             if status:
@@ -133,7 +153,7 @@ class Wave32:
         n = len(q)
         if (
             not n
-            or q.shape != (n, 16, 256)
+            or q.shape != (n, self._mqa_heads, 256)
             or k.shape != v.shape
             or k.ndim != 2
             or k.shape[-1] != width(bits)
@@ -171,7 +191,7 @@ class Wave32:
         check(
             self.hip.hipModuleLaunchKernel(
                 self.flash_fns[bits],
-                16 * n,
+                self._mqa_heads * n,
                 1,
                 1,
                 256,
@@ -190,15 +210,27 @@ class Wave32:
         n = len(q)
         if not n or (capture and n > 4):
             raise ValueError("Invalid GDP step count")
-        out = state.new_empty((n, *state.shape)) if capture else torch.empty_like(state)
-        y = q.new_empty((n, 24, 64))
+        heads = self._gdp_heads
+        if (
+            q.shape != (n, heads, 128)
+            or k.shape != (n, heads, 3, 128)
+            or v.shape != (n, heads, 3, 64)
+            or beta.shape != (n, heads, 3)
+            or decay.shape != (n, heads)
+            or state.shape != (heads, 128, 64)
+            or not q.is_cuda
+            or any(t.device != q.device for t in (k, v, beta, decay, state))
+        ):
+            raise ValueError("Unexpected GDP buffer layout")
+        out = state.new_empty((n, *state.shape) if capture else state.shape, dtype=torch.float32)
+        y = q.new_empty((n, heads, 64), dtype=torch.float32)
         xs = [t.float().contiguous() for t in (q, k, v, beta, decay, state)] + [out, y]
         params = [P(t.data_ptr()) for t in xs] + [I(n), I(int(capture))]
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
             self.hip.hipModuleLaunchKernel(
                 self.gdp_fn,
-                192,
+                heads * 64 // 8,  # Eight wave32 value channels per block.
                 1,
                 1,
                 256,
@@ -221,17 +253,18 @@ class Wave32:
         ):
             raise ValueError("Invalid prompt spans")
         if (
-            x.shape != (count if grouped else count // 10, 768)
+            x.shape != (count if grouped else count // 10, self._latent)
             or (not grouped and count % 10)
             or not 0 < count < 65536
             or bank.dtype != torch.uint8
-            or bank.shape[1] != 3342336
+            or bank.ndim != 2
+            or bank.shape[1] != self._stride
             or slots.dtype != torch.int32
             or not all(t.is_cuda and t.is_contiguous() for t in (x, bank, slots))
         ):
             raise ValueError("Invalid expert kernel inputs")
         stream = P(torch.cuda.current_stream().cuda_stream)
-        for second, width in enumerate((4096, 768)):
+        for second, width in enumerate((self._hidden, self._latent)):
             y = torch.empty((count, width), device="cuda", dtype=torch.float32)
             mode = second if packed_spans else second + 2 * int(grouped)
             params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [I(mode)]
@@ -253,4 +286,4 @@ class Wave32:
                 "expert_linear",
             )
             x = y
-        return y if grouped else y.view(-1, 10, 768)
+        return y if grouped else y.view(-1, 10, self._latent)
