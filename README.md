@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs the Nano 95B preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
+doit runs the Nano 95B preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
@@ -62,6 +62,8 @@ The web chat displays streamed thinking in a collapsible section and adds a copy
 | Context window | 128K, selectable from 16K to 1M |
 | Thinking | High · Low, High and Max from the model, plus a local Off preset |
 | Sampling | Temperature 1.0 · Top P 1.0 · Min P 0.005 |
+| Attention | Native HIP FlashAttention for text and MTP attention · selectable PyTorch reference |
+| KV cache | BF16 by default · INT8 and packed INT4 options |
 | Multi-token prediction | On, MTP3 with up to three target-verified draft candidates |
 | Vision | Off, loaded on demand |
 | Generation length | Remaining context, EOS or user stop. API callers can set a smaller limit |

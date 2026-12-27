@@ -11,52 +11,7 @@ from .memory import headroom
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from .vision import encode
 
-DEFAULTS = {
-    "mtp": True,
-    "mtp_depth": 3,
-    "vision": False,
-    "temperature": 1.0,
-    "top_p": 1.0,
-    "min_p": 0.005,
-    "context": 131072,
-    "thinking": "high",
-}
-MODEL_ID = "doit-nano"
-STATS = (
-    "cache_hits",
-    "ram_hits",
-    "routes",
-    "reads",
-    "read_bytes",
-    "io_calls",
-    "host_wait_s",
-    "drafted",
-    "accepted",
-    "verified_candidates",
-    "mtp_routes",
-    "mtp_hits",
-    "mtp_reads",
-    "verify_passes",
-    "target_tokens",
-    "prompt_tokens",
-    "prefilled",
-    "generated",
-    "tps",
-    "ttft",
-    "elapsed",
-    "cached_bytes",
-    "thinking_tokens",
-    "group_savings",
-    "prefill_tps",
-    "prefill_seconds",
-    "prefix_tokens",
-    "prefill_gpu_average",
-    "prefill_gpu_samples",
-    "prefill_gpu_above80",
-    "decode_gpu_average",
-    "decode_gpu_samples",
-    "decode_gpu_above80",
-)
+from .settings import DEFAULTS, MODEL_ID, STATS  # noqa: F401
 
 
 def validate_messages(messages, vision):

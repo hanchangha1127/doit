@@ -79,12 +79,17 @@
    <section><h2>Expert cache</h2><div class="between"><span>GPU hit rate</span><b id="hit">—</b></div>
     <div class="meter"><span id="hitBar"></span></div>
     <div class="between"><span>GPU / RAM</span><b id="cache">—</b></div>
+    <div class="between"><span>MTP on GPU</span><b id="mtpResident">—</b></div>
+    <div class="between"><span>MTP hit rate</span><b id="mtpHits">—</b></div>
+    <div class="between"><span>MTP file reads</span><b id="mtpReads">—</b></div>
     <div class="between"><span>Host cache hits</span><b id="ramHits">—</b></div>
     <div class="between" title="Includes reads served by the OS cache"><span id="readLabel">File reads</span><b id="read">—</b></div>
     <div class="between"><span>Grouped routes saved</span><b id="saved">—</b></div>
    </section>
    <section><h2>Session</h2>
     <div class="between"><span>Context window</span><b id="windowSize">—</b></div>
+    <div class="between"><span>Attention</span><b id="attnName">—</b></div>
+    <div class="between"><span>KV cache</span><b id="kvName">—</b></div>
     <div class="between"><span>Reused prefix</span><b id="prefix">—</b></div>
     <div class="between"><span id="mtpLabel">MTP3 accepted</span><b id="mtpCount">—</b></div>
     <div class="between" title="Output tokens per main model check, excluding the first token"><span>Tokens per check</span><b id="perCheck">—</b></div>
@@ -102,6 +107,8 @@
  <label class="between">MTP <input type="checkbox" role="switch" id="mtp" checked></label>
  <label class="between">Draft depth <select id="mtp_depth" aria-label="MTP draft depth"><option value="1">MTP1</option><option value="2">MTP2</option><option value="3" selected>MTP3</option></select></label>
  <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
+ <label class="between">FlashAttention <input type="checkbox" role="switch" id="flash_attention" checked></label>
+ <label class="between">KV cache <select id="kv_bits"><option value="16">BF16</option><option value="8">INT8</option><option value="4">INT4</option></select></label>
  <hr>
  <label class="between">Temperature <input type="number" min="0" max="2" step="0.01" value="1" id="temperature"></label>
  <label class="between">Top P <input type="number" min="0.001" max="1" step="0.001" value="1" id="top_p"></label>

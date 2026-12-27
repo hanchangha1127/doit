@@ -1,8 +1,8 @@
 "use strict";
 const $ = id=>document.getElementById(id);
 let last, running=false, configuring=false, pendingImage="", turns=[], toastTimer, tracking={ppChart:[],chart:[],gpuChart:[]};
-const labels={thinking:"Thinking",idle:"Ready",loading:"Loading",warming:"Preloading",configuring:"Applying settings",encoding:"Encoding",prefill:"Processing prompt",vision:"Encoding image",decode:"Generating",unloaded:"Unloaded",error:"Error"};
-const keys=["mtp","mtp_depth","vision","temperature","context","thinking","min_p","top_p"];
+const labels={thinking:"Thinking",idle:"Ready",loading:"Loading",warming:"Preloading",configuring:"Applying settings",encoding:"Encoding",prefill:"Processing prompt",vision:"Encoding image",decode:"Generating",unloaded:"Unloaded",unloading:"Unloading",error:"Error"};
+const keys=["mtp","mtp_depth","vision","temperature","context","thinking","min_p","top_p","kv_bits","flash_attention"];
 const gb=n=>((n||0)/2**30).toFixed(1);
 function toast(s){
   $("toast").textContent=s;$("toast").hidden=false;clearTimeout(toastTimer);
@@ -105,7 +105,12 @@ async function poll(){
   $("readLabel").textContent="Expert reads"+(d.expert_drive?" · "+d.expert_drive:"");
   $("read").textContent=d.read_bytes>=1073741824?gb(d.read_bytes)+" GiB":(d.read_bytes/1048576).toFixed(1)+" MiB";
   $("prefix").textContent=(d.prefix_tokens||0)+" tok";
-  const depth=d.mtp_active_depth??d.mtp_depth??(d.settings.mtp?1:0);
+  const depth=d.busy?(d.mtp_active_depth??d.mtp_depth):d.mtp_depth;
+  $("mtpResident").textContent=d.ready?(d.mtp_resident||0)+" / 512"+(d.mtp_pinned?" · Pinned":""):"—";
+  $("mtpHits").textContent=d.mtp_routes?(100*d.mtp_hits/d.mtp_routes).toFixed(1)+"%":"—";
+  $("mtpReads").textContent=d.mtp_routes?String(d.mtp_reads):"—";
+  $("attnName").textContent=d.ready?d.attention_backend||"—":"—";
+  $("kvName").textContent=d.ready?({16:"BF16",8:"INT8",4:"INT4"}[d.kv_bits]||"—"):"—";
   $("mtpLabel").textContent=(depth?"MTP"+depth:"MTP")+" accepted";
   $("mtpCount").textContent=depth?d.accepted+" / "+d.drafted:"Off";
   $("perCheck").textContent=d.verify_passes?(d.target_tokens/d.verify_passes).toFixed(2):"—";
@@ -126,7 +131,7 @@ async function poll(){
   $("monitorFoot").textContent="Last 60 seconds · "+d.gpu_scope;
   $("configInfo").textContent=configuring?"Applying settings…":"Changes apply to local requests.";
   $("attach").title=d.settings.vision?"Attach image":"Enable vision in settings to attach an image";
-  $("power").textContent=d.ready?"Unload model":"Load model";
+  $("power").textContent=d.phase==="unloading"?"Unloading…":d.ready?"Unload model":"Load model";
   let info = "";
   if(d.busy)info=state+(d.phase==="prefill"?" · "+d.prefilled+" / "+d.prompt_tokens+" tok"+(d.block?" · Block "+d.block+"/"+d.blocks:""):
     d.phase==="loading"||d.phase==="warming"?" · "+d.load_pct+"%":["decode","thinking"].includes(d.phase)?" · "+d.generated+" tok":"");

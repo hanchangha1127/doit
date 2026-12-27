@@ -14,6 +14,7 @@ from .prefix import PrefixCache
 from .prefill import group_plan
 from .context import CONTEXTS, attend, trim_attention
 from .kernels import Wave32
+from .kv import KV_BITS, row_bytes
 
 BF = torch.bfloat16
 MAX_SEQ = max(CONTEXTS)
@@ -153,6 +154,7 @@ class Nano:
         self.vision = None
         self.prefix = PrefixCache()
         self.mtp = None
+        self.attention_config = None
         self.chunk = min(capacity // 10, 12)
         if self.chunk < 2:
             raise ValueError("Need at least 20 slots per layer")
@@ -197,7 +199,7 @@ class Nano:
                     raise ValueError("Expert file has a different index or payload hash")
         self.stats.update(load_pct=100, cache_slots=capacity, gpu_total=torch.cuda.mem_get_info()[1])
 
-    def options(self, mtp=True, vision=False):
+    def options(self, mtp=True, vision=False, kv_bits=16, flash_attention=True):
         if not vision:
             self.vision = None
         if not mtp:
@@ -213,6 +215,31 @@ class Nano:
             with Part(self.folder, "vision") as part:
                 self.vision = load_tensors(part, "vision")
         self.stats.update(mtp_loaded=self.mtp is not None, vision_loaded=self.vision is not None)
+        self.configure_attention(kv_bits, flash_attention)
+
+    def configure_attention(self, bits, flash):
+        if bits not in KV_BITS or type(flash) is not bool:
+            raise ValueError("Invalid attention format")
+        config = (bits, flash, self.mtp is not None)
+        if self.attention_config == config:
+            return
+        # Both changed quantization and changed reduction order can alter cached hidden states.
+        self.prefix = PrefixCache()
+        contexts = [w for _, kind, _, w in self.blocks if kind == "*"]
+        if self.mtp is not None:
+            contexts.append(self.mtp)
+        for w in contexts:
+            w["_kv_bits"] = bits
+            w["_flash"] = self.kernel.flash if flash else None
+        self.attention_config = config
+        self.stats.update(
+            attention_backend="HIP FlashAttention" if flash else "PyTorch reference",
+            kv_bits=bits,
+            kv_row_bytes=row_bytes(bits),
+            kv_layers=len(contexts),
+            kv_bytes_per_token=row_bytes(bits) * len(contexts),
+            prefix_bytes=0,
+        )
 
     def plan_moe(self, x, w, layer, mtp=False):
         scores = F.linear(x.float(), w["gate.weight"]).sigmoid()
@@ -220,7 +247,11 @@ class Nano:
         probs = scores.gather(1, ids)
         probs = (3.16 * probs / probs.sum(-1, keepdim=True)).unsqueeze(-1)
         latent = project(x, w, "routed_expert_down_proj")
-        grouped = len(ids) > self.chunk
+        key = (layer, mtp)
+        capacity = self.cache.bank_sizes.get(key, self.cache.capacity)
+        grouped = ids.numel() > min(120, len(self.cache.ring[0]))
+        if not grouped and ids.numel() > capacity:
+            grouped = len(set(ids.flatten().tolist())) > capacity
         if grouped:
             ready = group_plan(self.cache, layer, ids, mtp, latent, self.kernel)
         else:

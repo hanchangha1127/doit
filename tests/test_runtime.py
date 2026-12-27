@@ -16,6 +16,8 @@ class RuntimeTests(unittest.TestCase):
                 vision=False,
                 mtp=True,
                 mtp_depth=3,
+                kv_bits=16,
+                flash_attention=True,
                 thinking="high",
                 temperature=1.0,
                 top_p=1.0,
@@ -28,6 +30,8 @@ class RuntimeTests(unittest.TestCase):
         for bad in (
             {"mtp_depth": True},
             {"mtp_depth": 0},
+            {"kv_bits": 2},
+            {"flash_attention": 1},
             {"mtp_depth": 4},
             {"max_tokens": 1},
             {"thinking": "medium"},

@@ -1,0 +1,89 @@
+"""Native FlashAttention, grouped KV storage and cache cursor checks."""
+
+import unittest
+import torch
+
+from doit_runtime.kv import pack, unpack, row_bytes
+from doit_runtime.context import History, PAGE, trim_attention
+from doit_runtime.generate import DEFAULTS
+from server import options
+
+
+class KVTests(unittest.TestCase):
+    def test_config_and_sizes(self):
+        self.assertEqual(DEFAULTS["kv_bits"], 16)
+        self.assertTrue(DEFAULTS["flash_attention"])
+        for bits, size in [(16, 1024), (8, 544), (4, 288)]:
+            self.assertEqual(options({"kv_bits": bits}, DEFAULTS)["kv_bits"], bits)
+            self.assertEqual(row_bytes(bits), size)
+        for k in (False, 0, 2, 3, 4.0, 8.0, 32, "8"):
+            with self.assertRaises(ValueError):
+                options({"kv_bits": k}, DEFAULTS)
+
+    def test_pack_shape_and_error(self):
+        torch.manual_seed(8)
+        a = torch.randn(120, 256, dtype=torch.bfloat16)
+        a[0] = 0.0
+        for bits, bound in ((16, 0), (8, 0.008), (4, 0.125)):
+            b = pack(a, bits)
+            self.assertEqual(b.element_size() * b.nelement() * 2, len(a) * row_bytes(bits))
+            c = unpack(b, bits)
+            self.assertEqual(float(c[0].abs().sum()), 0)
+            self.assertLessEqual(float((a - c).float().square().mean().sqrt()), bound)
+            self.assertTrue(torch.isfinite(c).all())
+
+    def test_rollback_after_page_boundary(self):
+        torch.set_num_threads(2)
+        for bits in (4, 8, 16):
+            a = torch.arange(256, dtype=torch.bfloat16)[None, :].expand(PAGE + 1, -1)
+            idx = torch.zeros(PAGE + 1, 128, dtype=a.dtype)
+            p = pack(a, bits)
+            history = History(bits=bits).extend(p, p, idx)
+            prefix = trim_attention(history, 3)
+            extra = pack(-a[:4], bits)
+            extended = prefix.extend(extra, extra, idx[:4])
+            keys, vals = extended.gather(torch.tensor([[0, PAGE - 3, PAGE - 2, PAGE + 1]]))
+            self.assertEqual(extended.n, PAGE + 2)
+            self.assertEqual(extended.bits, bits)
+            self.assertTrue(torch.equal(keys, vals))
+            self.assertTrue(torch.equal(keys[0], torch.cat((p[:2], extra[:2]))))
+
+
+def validate_device(kernel):
+    torch.manual_seed(81)
+    results = {}
+    for bits in (16, 8, 4):
+        peak = 0.0
+        for n, m in ((1, 1), (4, 31), (4, 32), (4, 33), (32, 129), (9, 2048)):
+            q = torch.randn((n, 16, 256), device="cuda")
+            k, v = [
+                pack(torch.randn(m, 256, dtype=torch.bfloat16, device="cuda"), bits) for _ in range(2)
+            ]
+            keys, values = unpack(k, bits).float(), unpack(v, bits).float()
+            out = kernel.flash(q, k, v, bits)
+            causal = torch.ones(n, m, device="cuda", dtype=torch.bool).triu(m - n + 1)
+            scores = (q @ keys.T / 16).masked_fill(causal[:, None], -torch.inf)
+            ref = (scores.softmax(-1) @ values).flatten(1)
+            torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+            peak = max(peak, (out - ref).abs().max().item())
+            ids = torch.randint(m, (n, 65), device="cuda")
+            valid = torch.ones_like(ids, dtype=torch.bool)
+            valid[:, :32] = False
+            idx = ids.masked_fill(~valid, -1)
+            scores = (q @ keys[ids].transpose(1, 2) / 16).masked_fill(~valid[:, None], -torch.inf)
+            ref = (scores.softmax(-1) @ values[ids]).flatten(1)
+            joined = torch.cat((k, v), 1)
+            for gathered in (False, True):
+                source = joined[ids].flatten(0, 1) if gathered else joined
+                a, b = source.chunk(2, dim=1)
+                out = kernel.flash(q, a, b, bits, idx, gathered=gathered)
+                torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                peak = max(peak, (out - ref).abs().max().item())
+        results[bits] = peak
+    return results
+
+
+if __name__ == "__main__":
+    from doit_runtime.kernels import Wave32
+
+    print("Dense, indexed and gathered FLASH max errors:", validate_device(Wave32()))

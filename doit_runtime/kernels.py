@@ -45,7 +45,9 @@ class Wave32:
         self.hip, rtc = runtime_libraries()
         hip = self.hip
         prog = P()
-        src = Path(__file__).with_name("mxfp4.hip").read_bytes()
+        src = b"\n".join(
+            Path(__file__).with_name(name).read_bytes() for name in ("mxfp4.hip", "flash.hip")
+        )
         check(
             rtc.hiprtcCreateProgram(c.byref(prog), src, b"mxfp4.hip", 0, None, None),
             "hiprtcCreateProgram",
@@ -71,12 +73,77 @@ class Wave32:
             "hipModuleGetFunction",
         )
         self.gdp_fn = P()
+        self.flash_fns = {}
+        for bits in (16, 8, 4):
+            fn = P()
+            check(hip.hipModuleGetFunction(c.byref(fn), self.module, f"flash_{bits}".encode()), "flash")
+            self.flash_fns[bits] = fn
         self.four_fn = P()
         check(
             hip.hipModuleGetFunction(c.byref(self.four_fn), self.module, b"expert_four"), "expert_four"
         )
         check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
         hip.hipModuleLaunchKernel.argtypes = [P] + [c.c_uint] * 7 + [P, P, P]
+
+    def flash(self, q, k, v, bits, ids=None, gathered=False):
+        from .kv import width
+
+        q = q.float().contiguous()
+        n = len(q)
+        if (
+            not n
+            or q.shape != (n, 16, 256)
+            or k.shape != v.shape
+            or k.ndim != 2
+            or k.shape[-1] != width(bits)
+            or k.stride() != v.stride()
+            or k.stride(-1) != 1
+            or k.dtype != v.dtype
+            or k.dtype != (torch.bfloat16 if bits == 16 else torch.uint8)
+            or not q.is_cuda
+            or q.device != k.device
+            or q.device != v.device
+        ):
+            raise ValueError("Unexpected FlashAttention buffer layout")
+        mode = 0
+        columns = len(k)
+        if ids is not None:
+            if ids.ndim != 2 or ids.shape[0] != n or ids.device != q.device:
+                raise ValueError("Invalid DSA indices")
+            ids = ids.int().contiguous()
+            columns = ids.shape[1]
+            mode = 2 if gathered else 1
+            if gathered and len(k) != n * columns:
+                raise ValueError("Bad gathered KV size")
+        elif columns < n:
+            raise ValueError("Not enough causal keys")
+        out = torch.empty_like(q)
+        params = [P(t.data_ptr()) for t in (q, k, v)] + [
+            P(ids.data_ptr() if ids is not None else 0),
+            P(out.data_ptr()),
+            I(n),
+            I(columns),
+            I(k.stride(0) * k.element_size()),
+            I(mode),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.flash_fns[bits],
+                16 * n,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                P(torch.cuda.current_stream().cuda_stream),
+                ptrs,
+                None,
+            ),
+            "flash_attention",
+        )
+        return out.flatten(1)
 
     def gdp(self, q, k, v, beta, decay, state, *, capture=False):
         n = len(q)

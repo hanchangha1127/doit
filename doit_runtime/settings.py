@@ -1,0 +1,52 @@
+"""HTTP defaults shared without importing the GPU stack."""
+
+CONTEXTS = (16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+KV_BITS = (16, 8, 4)
+DEFAULTS = {
+    "mtp": True,
+    "mtp_depth": 3,
+    "kv_bits": 16,
+    "flash_attention": True,
+    "vision": False,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005,
+    "context": 131072,
+    "thinking": "high",
+}
+MODEL_ID = "doit-nano"
+STATS = (
+    "cache_hits",
+    "ram_hits",
+    "routes",
+    "reads",
+    "read_bytes",
+    "io_calls",
+    "host_wait_s",
+    "drafted",
+    "accepted",
+    "verified_candidates",
+    "mtp_routes",
+    "mtp_hits",
+    "mtp_reads",
+    "verify_passes",
+    "target_tokens",
+    "prompt_tokens",
+    "prefilled",
+    "generated",
+    "tps",
+    "ttft",
+    "elapsed",
+    "cached_bytes",
+    "thinking_tokens",
+    "group_savings",
+    "prefill_tps",
+    "prefill_seconds",
+    "prefix_tokens",
+    "prefill_gpu_average",
+    "prefill_gpu_samples",
+    "prefill_gpu_above80",
+    "decode_gpu_average",
+    "decode_gpu_samples",
+    "decode_gpu_above80",
+)

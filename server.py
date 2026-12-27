@@ -3,23 +3,17 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import gc
 import json
 from pathlib import Path
-import threading
 import time
 import traceback
 import uuid
 
 from aiohttp import web
 import psutil
-import torch
 
-from doit_runtime.model import Nano
-from doit_runtime.context import CONTEXTS
-from doit_runtime.metrics import Monitor
-from doit_runtime.memory import headroom
-from doit_runtime.generate import DEFAULTS, MODEL_ID, generate, prepare, STATS
+from doit_runtime.worker import DeviceProcess
+from doit_runtime.settings import CONTEXTS, KV_BITS, DEFAULTS, MODEL_ID, STATS
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FOLDER = ROOT.parent / "NemoChonk-Nano-95B-A7B-Preview-DT-Native"
@@ -47,6 +41,10 @@ def options(requested, current):
         raise ValueError("mtp and vision must be boolean")
     if type(cfg["mtp_depth"]) is not int or not 1 <= cfg["mtp_depth"] <= 3:
         raise ValueError("mtp_depth must be 1, 2 or 3")
+    if type(cfg["kv_bits"]) is not int or cfg["kv_bits"] not in KV_BITS:
+        raise ValueError("kv_bits must be 16, 8 or 4")
+    if type(cfg["flash_attention"]) is not bool:
+        raise ValueError("flash_attention must be boolean")
     if type(cfg["context"]) is not int or cfg["context"] not in CONTEXTS:
         raise ValueError("Invalid context window")
     if cfg["thinking"] not in ("off", "low", "high", "max"):
@@ -71,78 +69,62 @@ class Service:
         self.stats.update(phase="loading", load_pct=0, error=None, gpu="", policy=policy)
         self.engine = None
         self.busy = False
-        self.stop = threading.Event()
+        self.stop = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="doit-gpu")
         self.created = int(time.time())
         self.task = None
-        self.monitor = Monitor(self.stats)
 
-    def record_memory(self):
-        if torch.cuda.is_available():
-            self.stats.update(
-                gpu_allocated=torch.cuda.memory_allocated(), gpu_reserved=torch.cuda.memory_reserved()
-            )
-
-    @torch.inference_mode()
     def load(self):
-        torch.set_num_threads(max(1, min(6, psutil.cpu_count(logical=False) or 4)))
-        print("Loading Nano core and compiling GPU kernels...", flush=True)
-        print(f"Expert source: {self.expert_dir / 'nano-experts.dt'}", flush=True)
-        self.stats["expert_drive"] = self.expert_dir.anchor.rstrip("/\\") or "/"
-        model = Nano(self.folder, self.stats, self.slots or 128, expert_dir=self.expert_dir)
-        model.tile = self.tile
+        runner = DeviceProcess(
+            self.stats, self.folder, self.expert_dir, self.slots, self.policy, self.tile, self.settings
+        )
         try:
-            model.options(self.settings["mtp"], self.settings["vision"])
-            model.cache.policy = self.policy
-            model.cache.warm(self.settings["mtp"], self.settings["vision"], self.slots or None)
-            model.chunk = min(12, min(model.cache.bank_sizes.values()) // 10)
+            runner.result()
         except BaseException:
-            model.cache.close()
+            runner.close()
+            self.stats.update(worker_pid=None)
             raise
-        self.engine = model
-        self.record_memory()
+        self.engine = runner
+        self.stop = runner.stop
 
-    @torch.inference_mode()
     def change(self, new):
-        if self.engine.cache.primed != (new["mtp"], new["vision"]):
-            cache = self.engine.cache
-            if new["mtp"] and (0, True) not in cache.bank_sizes:
-                cache.reset()
-            if new["vision"] and self.engine.vision is None:
-                cache.reserve_host(8.3)
-                torch.cuda.synchronize()
-                gc.collect()
-                torch.cuda.empty_cache()
-                if headroom(self.stats)[0] < 5.35 * 1024**3:
-                    cache.reset()
-            cache.primed = None
-            self.engine.options(new["mtp"], new["vision"])
-            torch.cuda.empty_cache()
-            if not cache.banks:
-                cache.warm(new["mtp"], new["vision"], self.slots or None)
-                self.engine.chunk = min(12, min(cache.bank_sizes.values()) // 10)
-            else:
-                cache.restore_capacity(new["mtp"], new["vision"])
-        torch.cuda.empty_cache()
-        self.record_memory()
+        self.engine.call("change", new)
 
     def release(self):
+        self.stats["phase"] = "unloading"
         if self.engine is not None:
-            torch.cuda.synchronize()
-            self.engine.cache.close()
-            self.engine = None
-            gc.collect()
-            torch.cuda.empty_cache()
+            self.engine.close()
+        self.engine = None
+        self.stop = None
+        # Report an empty device only after the OS has reaped this exact process.
+        self.stats.clear()
+        self.stats.update(dict.fromkeys(STATS, 0))
         self.stats.update(
+            phase="unloaded",
+            load_pct=0,
+            worker_pid=None,
             mtp_loaded=False,
             vision_loaded=False,
-            cached_bytes=0,
-            load_pct=0,
+            core_loaded=False,
+            gpu_allocated=0,
+            gpu_reserved=0,
             ram_slots=0,
             preloaded=0,
             prefix_bytes=0,
+            policy=self.policy,
+            mtp_resident=0,
+            mtp_pinned=False,
+            shared_used=0,
+            dedicated_used=0,
+            gpu_busy=None,
         )
-        self.record_memory()
+
+    def loaded(self):
+        return (
+            self.engine is not None
+            and self.stats["phase"] != "unloading"
+            and self.engine.proc.is_alive()
+        )
 
     async def execute(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self.executor, fn, *args)
@@ -164,11 +146,10 @@ class Service:
         await self.boot()
         if self.engine is None:
             raise RuntimeError(self.stats["error"])
-        self.monitor.thread.start()
 
     async def cleanup(self, app):
-        self.monitor.stop.set()
-        self.stop.set()
+        if self.stop is not None:
+            self.stop.set()
         if self.task:
             await self.task
         await self.execute(self.release)
@@ -179,7 +160,7 @@ class Service:
         data = dict(self.stats)
         data.update(
             mtp_depth=self.settings["mtp_depth"] if self.settings["mtp"] else 0,
-            ready=self.engine is not None,
+            ready=self.loaded(),
             busy=self.busy,
             settings=self.settings,
             model=MODEL_ID,
@@ -193,7 +174,7 @@ class Service:
         return web.json_response(data)
 
     async def health(self, request):
-        ok = self.engine is not None and self.stats["phase"] != "error"
+        ok = self.loaded() and self.stats["phase"] != "error"
         return web.json_response(
             {"status": "ok" if ok else self.stats["phase"], "model": MODEL_ID},
             status=200 if ok else 503,
@@ -240,14 +221,17 @@ class Service:
     async def control(self, request):
         cmd = request.match_info["cmd"]
         if cmd == "cancel":
-            self.stop.set()
+            if self.stop is not None:
+                self.stop.set()
             return web.json_response({"ok": True})
         if self.busy:
             return error("Engine busy", 409)
-        if cmd == "load" and self.engine is None:
+        if cmd == "load" and not self.loaded():
             self.busy = True
+            if self.engine is not None:
+                await self.execute(self.release)
             self.task = asyncio.create_task(self.boot())
-        elif cmd == "unload" and self.engine:
+        elif cmd == "unload" and self.engine is not None:
             self.busy = True
             try:
                 await self.execute(self.release)
@@ -272,7 +256,7 @@ class Service:
             return error("include_reasoning requires streaming")
         if not isinstance(stream, bool):
             return error("stream must be boolean")
-        if self.engine is None:
+        if not self.loaded():
             return error("Nano is not loaded. See /api/status", 503)
         if self.busy:
             return error("One session at a time. Retry after the current request.", 429)
@@ -287,22 +271,12 @@ class Service:
         created = int(time.time())
         base = dict(id=rid, model=MODEL_ID, created=created)
 
-        def emit(text):
-            loop.call_soon_threadsafe(chunks.put_nowait, {"content": text})
+        def emit(delta):
+            loop.call_soon_threadsafe(chunks.put_nowait, delta)
 
-        def emit_reasoning(text):
-            loop.call_soon_threadsafe(chunks.put_nowait, {"reasoning_content": text})
-
-        def run(prepared):
+        def run():
             try:
-                return generate(
-                    self.engine,
-                    prepared,
-                    self.settings,
-                    emit,
-                    self.stop,
-                    emit_reasoning if include_reasoning else None,
-                )
+                return self.engine.call("generate", include_reasoning, emit)
             finally:
                 loop.call_soon_threadsafe(chunks.put_nowait, None)
 
@@ -318,7 +292,7 @@ class Service:
             )
 
         try:
-            prepared = await self.execute(prepare, self.engine, data, self.settings)
+            await self.execute(self.engine.call, "prepare", data)
             if stream:
                 resp = web.StreamResponse(
                     headers={
@@ -329,7 +303,7 @@ class Service:
                 )
                 await resp.prepare(request)
                 await send(chunk({"role": "assistant", "content": ""}))
-            task = loop.run_in_executor(self.executor, run, prepared)
+            task = loop.run_in_executor(self.executor, run)
             content = []
             while True:
                 try:
@@ -393,7 +367,6 @@ class Service:
                     await asyncio.shield(task)
                 except Exception:
                     pass
-            await self.execute(self.record_memory)
             self.stats["phase"] = "idle"
             self.busy = False
 

@@ -3,8 +3,10 @@
 import math
 import torch
 from torch.nn import functional as F
+from .kv import pack, unpack, width
 
-CONTEXTS = (16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+from .settings import CONTEXTS  # noqa: F401
+
 TOP = 2048
 PAGE = 16384
 
@@ -12,11 +14,14 @@ PAGE = 16384
 class History:
     """Immutable cursor. Appends share full pages; a rejected draft is overwritten on the next append."""
 
-    def __init__(self, n=0, pages=None):
+    def __init__(self, n=0, pages=None, bits=16):
         self.n = n
         self.pages = [] if pages is None else pages
+        self.bits = bits
 
     def extend(self, k, v, index):
+        if k.shape != v.shape or k.shape[-1] != width(self.bits) or len(k) != len(index):
+            raise ValueError("Incompatible KV page")
         pages = self.pages.copy()
         n = self.n
         pos = 0
@@ -24,11 +29,13 @@ class History:
             page, off = divmod(n, PAGE)
             count = min(PAGE - off, len(k) - pos)
             if len(pages) == page:
-                # Keep the first 16k keys and values beside the index; spill later pages.
+                # Quantized rows retain their scales on either side of the page boundary.
                 pages.append(
                     (
                         torch.empty(
-                            (PAGE, 512), dtype=k.dtype, device=k.device if page == 0 else "cpu"
+                            (PAGE, width(self.bits) * 2),
+                            dtype=k.dtype,
+                            device=k.device if page == 0 else "cpu",
                         ),
                         torch.empty((PAGE, 128), dtype=index.dtype, device=index.device),
                     )
@@ -39,13 +46,13 @@ class History:
             kv[off : off + count].copy_(torch.cat((k[sl], v[sl]), 1))
             n += count
             pos += count
-        return History(n, pages)
+        return History(n, pages, self.bits)
 
     def previous(self, steps=1):
         if not 0 <= steps <= self.n:
             raise ValueError("Invalid attention rollback")
         length = self.n - steps
-        return History(length, self.pages[: (length + PAGE - 1) // PAGE])
+        return History(length, self.pages[: (length + PAGE - 1) // PAGE], self.bits)
 
     def select(self, query, weight):
         # Never construct an attention matrix proportional to context squared.
@@ -71,10 +78,16 @@ class History:
         return indices, best.isfinite()
 
     def gather(self, ids):
+        size = width(self.bits)
         if self.n <= PAGE and self.pages[0][0].device == ids.device:
-            return self.pages[0][0].index_select(0, ids.flatten()).view(*ids.shape, 512).split(256, -1)
+            return (
+                self.pages[0][0]
+                .index_select(0, ids.flatten())
+                .view(*ids.shape, 2 * size)
+                .split(size, -1)
+            )
         loc = ids.flatten().cpu()
-        result = torch.empty((len(loc), 512), dtype=self.pages[0][0].dtype)
+        result = torch.empty((len(loc), 2 * size), dtype=self.pages[0][0].dtype)
         blocks = loc // PAGE
         for group in blocks.unique().tolist():
             where = (blocks == group).nonzero().flatten()
@@ -82,7 +95,7 @@ class History:
             result.index_copy_(
                 0, where, data.index_select(0, (loc[where] % PAGE).to(data.device)).cpu()
             )
-        return result.to(ids.device).view(*ids.shape, 512).split(256, -1)
+        return result.to(ids.device).view(*ids.shape, 2 * size).split(size, -1)
 
 
 def trim_attention(record, steps):
@@ -109,29 +122,54 @@ def attend(x, q, k, v, w, prev):
     def proj(t, name):
         return F.linear(t, w["attention.indexer." + name + ".weight"])
 
+    bits = w.get("_kv_bits", 16)
+    flash = w.get("_flash")
+    k, v = pack(k, bits), pack(v, bits)
     index = ln(proj(x, "wk"), "k_norm")
     if prev is None or isinstance(prev, tuple) and len(prev[0]) + len(x) <= TOP:
         if prev:
             k, v, index = (torch.cat((old, new)) for old, new in zip(prev, (k, v, index)))
-        scores = (q @ k.float().T) / 16.0
+        else:
+            k, v = k.contiguous(), v.contiguous()
+        if flash is not None:
+            return flash(q, k, v, bits), (k, v, index)
+        scores = (q @ unpack(k, bits).float().T) / 16.0
         if len(q) > 1:
             mask = torch.ones((len(q), len(k)), dtype=torch.bool, device=x.device).triu(
                 1 + len(k) - len(q)
             )
             scores.masked_fill_(mask[:, None, :], -torch.inf)
-        return (scores.softmax(-1) @ v.float()).flatten(1), (k, v, index)
+        return (scores.softmax(-1) @ unpack(v, bits).float()).flatten(1), (k, v, index)
     if isinstance(prev, tuple):
-        prev = History().extend(*prev)
+        prev = History(bits=bits).extend(*prev)
+    if prev.bits != bits:
+        raise ValueError("Cannot share a prefix across KV formats")
     history = prev.extend(k, v, index)
     query = proj(ln(x, "q_input_norm"), "wq_b").view(-1, 4, 128)
     weights = proj(x, "weights_proj").float() / math.sqrt(128 * 4)
     answers = []
     for start in range(0, len(x), 24):
         sl = slice(start, start + 24)
-        partial = History(history.n - len(x) + min(len(x), start + 24), history.pages)
+        partial = History(history.n - len(x) + min(len(x), start + 24), history.pages, bits)
         ids, valid = partial.select(query[sl], weights[sl])
+        if flash is not None and partial.n <= PAGE:
+            keys, values = partial.pages[0][0].split(width(bits), -1)
+            answers.append(flash(q[sl], keys, values, bits, ids.masked_fill(~valid, -1)))
+            continue
         keys, values = partial.gather(ids)
-        score = (q[sl] @ keys.float().transpose(1, 2)) / 16.0
+        if flash is not None:
+            answers.append(
+                flash(
+                    q[sl],
+                    keys.flatten(0, 1),
+                    values.flatten(0, 1),
+                    bits,
+                    ids.masked_fill(~valid, -1),
+                    gathered=True,
+                )
+            )
+            continue
+        score = (q[sl] @ unpack(keys, bits).float().transpose(1, 2)) / 16.0
         score.masked_fill_(~valid[:, None, :], -torch.inf)
-        answers.append(score.softmax(-1) @ values.float())
+        answers.append((score.softmax(-1) @ unpack(values, bits).float()).flatten(1))
     return torch.cat(answers).flatten(1), history

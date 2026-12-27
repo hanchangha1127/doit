@@ -98,10 +98,12 @@ The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch
 - [Monitor](http://127.0.0.1:8080/monitor) shows PP, TG, GPU activity, memory, file-read requests, expert hits, MTP acceptance and token counts. Switching tabs within the app keeps the conversation in memory. Reloading the page clears the UI conversation.
 - The theme button switches between light and dark and remembers the choice in the browser. The settings button changes the running engine. Session settings reset on restart.
 - MTP starts enabled. The model includes a shared draft head with a configured depth of three. The default MTP3 setting checks up to three sequential candidates together. Select MTP1, MTP2 or MTP3 under Draft depth. Use `mtp_depth` 0–3 in an API request to override the depth for that request. A rejected candidate rolls the recurrent and attention states back to the last committed position.
+- FlashAttention is enabled by default for the Nano text and draft attention layers. This is a native HIP implementation of tiled online softmax. It supports causal, indexed and gathered key/value rows. Disable it to use the PyTorch reference path. GDP layers use a separate recurrent kernel.
+- Set KV cache to BF16, INT8 or INT4. Changing this option clears incompatible prefix snapshots. INT8 and INT4 use per-row, 32-element symmetric groups with BF16 scales. One 256-component K/V pair occupies 1,024, 544 or 288 bytes respectively. The 128-component indexer and recurrent state keep their own precision. Total device memory does not shrink by the same ratio. Cache quantization may change outputs and never rewrites the DT files.
 - Vision starts disabled. Enable it before attaching an image. One PNG, JPEG or WebP image up to 8 MiB and 16 million pixels is accepted per request. Use a new chat to replace the image. The tokenizer's image processor converts pixels to patches.
 - Choose 16K, 32K, 64K, 128K, 256K, 512K or 1M. The default is 131,072 tokens. This is a combined prompt and generation budget. Long inputs can be slow. The upper setting is not a throughput or full-context quality guarantee.
 - The model's official reasoning levels are Low, High and Max. High is the default. Off is a local direct-answer template using an empty thinking span. Thinking tokens consume the context budget. The chat page streams Nano's thinking text in a collapsible panel. Final answers and fenced code blocks are separate. Only the final answer is added to subsequent messages. Off requests a direct answer.
-- Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload model** on Monitor. Loading again reinitializes the runtime and caches.
+- Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload model** on Monitor. The model runs in its own process. Unload waits for that process to exit, including its core tensors, host transfers, experts and HIP context. The HTTP service remains online, and /health returns 503 until reload completes. Loading again reinitializes the runtime and caches. Check worker_pid and core_loaded on the status endpoint.
 
 ## 5. Call the local API
 
@@ -135,7 +137,7 @@ Defaults are `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The caller can ov
 | --- | --- | --- |
 | `/health` | GET | Readiness |
 | `/api/status` | GET | Live metrics and settings |
-| `/api/settings` | POST | Partial JSON update, e.g. `{"context":131072,"vision":false,"mtp":true,"thinking":"high"}` |
+| `/api/settings` | POST | Partial JSON update, e.g. `{"context":131072,"vision":false,"mtp":true,"mtp_depth":3,"kv_bits":8,"flash_attention":true,"thinking":"high"}` |
 | `/api/cancel` | POST | Stop an active generation at a safe boundary |
 | `/api/unload`, `/api/load` | POST | Release or reload the runtime |
 
