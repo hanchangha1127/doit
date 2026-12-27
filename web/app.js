@@ -13,7 +13,7 @@ function icon(id){return '<svg><use href="#'+id+'"/></svg>'}
 function copy(s){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>toast(s))}
 $("apiText").textContent=location.host+"/v1";
 $("api").onclick=()=>copy(location.origin+"/v1");
-const shortName=m=>m.label.replace(/^NemoChonk\s+/i,"");
+const shortName=m=>m.id==="doit-flash"?"Flash":"Nano";
 const changing=d=>["loading","warming","unloading","configuring"].includes(d?.phase);
 function locked(){return !last||!!modelRequest||running||configuring||last.busy||changing(last)}
 function title(){
@@ -68,12 +68,12 @@ function chart(id,history){
 }
 window.onresize=charts;setTheme(localStorage.getItem("doit.theme")==="light");route();
 function syncModel(d){
- const fallback=d.model==="doit-flash"?{id:d.model,label:"NemoChonk Flash",size:"422B"}:{id:d.model,label:"NemoChonk Nano",size:"95B"};
+ const fallback={id:d.model,label:shortName({id:d.model})};
  if(!d.models?.length)d.models=[fallback];
  const installed=d.models;
- const entry=installed.find(m=>m.id===d.model);
+
  const changed=model&&model.id!==d.model;
- model={id:d.model,label:d.model_label||entry?.label||fallback.label,size:d.model_size||entry?.size||fallback.size};
+ model=fallback;
  if(changed){
   clearChat();
   for(const series of Object.values(tracking))series.length=0;
@@ -84,9 +84,7 @@ function syncModel(d){
  if(key===menuKey)return;
  menuKey=key;
  title();
- $("welcomeName").textContent=model.label;
- $("welcomeSize").textContent=model.size;$("welcomeSize").hidden=!model.size;
- $("monitorModel").textContent=[model.label,model.size].filter(Boolean).join(" · ");
+ $("monitorModel").textContent=name;
  $("prompt").placeholder="Message "+name+"…";
  $("prompt").setAttribute("aria-label","Message "+model.label);
  $("messages").setAttribute("aria-label","Conversation with "+model.label);
@@ -102,12 +100,12 @@ function syncModel(d){
  $("modelLoads").replaceChildren();
  if(unloaded)select.append(new Option("Load model…",""));
  for(const m of installed){
-  const label=[shortName(m),m.size].filter(Boolean).join(" · ");
+  const label=shortName(m);
   select.append(new Option(label,m.id));
   if(m.id===model.id)continue;
   const button=document.createElement("button");
   button.textContent="Load "+label;
-  button.title="Load "+m.label+" and start a new chat";
+  button.title="Load "+shortName(m)+" and start a new chat";
   button.onclick=()=>requestModel(m.id);
   $("modelLoads").append(button);
  }
@@ -130,7 +128,7 @@ function update(){
  $("mtp_depth").disabled=blocked||!$("mtp").checked||!last?.settings?.mtp_depth;
 }
 function showState(state,info,ready){
- $("status").textContent=(model?shortName(model)+" · ":"")+state+(ready?" · HIP · Native MXFP4":"");
+ $("status").textContent=state+(ready?" · HIP · Native MXFP4":"");
  $("statusDot").className=ready?"ok":"";
  $("badge").classList.toggle("ready",ready);
  $("badge").textContent=state;
