@@ -87,6 +87,8 @@ PP measures uncached prompt processing. TG measures generated tokens after the f
 - The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
 - Flash and new Q3, Q2 and Q1 conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
 
-## Model and attribution
+## License and attribution
+
+The original doit engine, converters, web interface and documentation are available under the [MIT License](LICENSE). Third-party packages retain their respective licenses. The MIT grant does not cover the Mistral model, tokenizers, or derived DT weight files.
 
 Weights are provided separately by Mistral under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/001e8a39c5a0559a4da5683056bcc5547f0a2a18/LICENSE.md). The converter embeds the original license in the core file. Review its terms before use or redistribution. The engine's model equations were checked against the [Mistral reference](https://github.com/mistral/Mistral5-NemoChonk-Preview) and [vLLM's Mistral 5 implementation](https://github.com/vllm-project/vllm/pull/75326).

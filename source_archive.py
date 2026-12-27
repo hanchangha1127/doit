@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parent
 INCLUDE = (
     ".gitignore",
     ".gitattributes",
+    "LICENSE",
     "README.md",
     "agent.md",
     "requirements.txt",
