@@ -9,10 +9,9 @@ button,input,textarea{font:inherit;color:inherit}
 button{display:inline-flex;align-items:center;justify-content:center;gap:9px;cursor:pointer;background:transparent;border:0;padding:8px 11px;border-radius:9px;transition:background .15s,color .15s;white-space:nowrap}
 button:hover{background:#ffffff0a;color:white}
 button:disabled{cursor:default;opacity:.48}
-button:focus-visible,input:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
 header{height:69px;border-bottom:1px solid var(--line);padding:0 28px;background:#121315;gap:18px}
 .logo{width:110px;height:43px;object-fit:contain;filter:brightness(1.32)}
-.model{padding-left:20px;border-left:1px solid #36383d;font-size:15px;font-weight:600}
 .size{font:12px var(--mono);border:1px solid #383b40;border-radius:5px;color:#ced2da;padding:3px 6px;margin-left:6px}
 .spacer{flex:1}
 #api{font:12px var(--mono);color:var(--muted)}
@@ -36,7 +35,9 @@ h1{font-size:clamp(24px,2.2vw,34px);font-weight:600;letter-spacing:-.055em;margi
 .meta{display:flex;gap:9px;align-items:center;margin-top:10px}
 .meta button{padding:4px}
 .meta svg{width:15px;height:15px}
-#progress{min-height:28px;color:var(--muted);font-size:13px}
+.composerMeta{min-height:28px;display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:0 4px}
+#progress{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#tokens{white-space:nowrap;font-variant-numeric:tabular-nums}
 #composer{border:1px solid #404248;border-radius:20px;background:#1b1d20;box-shadow:0 8px 35px #0002;padding:15px 16px 12px}
 #composer:focus-within{border-color:#71857e}
 textarea{width:100%;display:block;resize:none;background:none;outline:none;border:none;min-height:49px;max-height:190px;padding:3px 5px;font-size:15px}
@@ -81,7 +82,7 @@ button{color:var(--ink)}
 nav{display:flex;gap:4px}
 nav a{padding:7px 16px;color:var(--muted);border-radius:8px;text-decoration:none;font-weight:500}
 nav a.active{background:var(--raised);color:var(--strong)}
-#fresh,#power{border:1px solid var(--edge);background:var(--surface)}
+#fresh,#power,#modelLoads button{border:1px solid var(--edge);background:var(--surface)}
 #fresh{padding:8px 13px}
 main{height:calc(100dvh - 69px)}
 .chat{height:100%}
@@ -95,12 +96,15 @@ main{height:calc(100dvh - 69px)}
 #composer{background:var(--surface);border-color:var(--edge);box-shadow:0 8px 35px var(--shadow)}
 #composer:focus-within{border-color:var(--muted)}
 #submit{background:var(--accent)}
-#tokens{margin-right:6px}
 #statusDot.ok{background:var(--lime)}
 .user,.assistant pre{background:var(--raised);border-color:var(--edge)}
 .picker{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
 select,input[type=number]{font:inherit;background:var(--surface);border:1px solid var(--edge);padding:5px 7px;color:var(--ink);border-radius:7px;width:94px}
 select{cursor:pointer}
+select:disabled,textarea:disabled{cursor:default}
+select:disabled{opacity:.65}
+#chatModel{width:auto;max-width:155px;font-size:13px;font-weight:500;background:var(--raised);border-color:transparent;padding:5px 7px}
+#chatModel:enabled:hover{border-color:var(--edge)}
 .picker select{width:auto;border:0;padding:5px 3px}
 dialog{width:min(385px,94%);padding:24px 27px 26px;border-radius:19px;border:1px solid var(--edge);background:var(--panel);color:var(--ink)}
 dialog::backdrop{background:#06090f75;backdrop-filter:blur(4px)}
@@ -112,8 +116,13 @@ hr{border:none;border-top:1px solid var(--line);margin:20px 0}
 #monitorPage{height:100%;overflow:auto}
 .board{max-width:1170px;width:92%;margin:0 auto;padding:6vh 0 30px}
 .board h1{color:var(--ink);font-size:34px;margin:0 0 10px}
-.eyebrow{font-size:11px;letter-spacing:.13em;color:var(--muted);font-weight:600}
-#badge{border-radius:24px;padding:5px 14px;background:var(--glow);color:var(--lime)}
+.eyebrow{text-transform:uppercase;font-size:11px;letter-spacing:.13em;color:var(--muted);font-weight:600}
+.modelActions,#modelLoads{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+#modelLoads:empty{display:none}
+#modelLoads button{background:var(--glow);border-color:transparent;color:var(--lime);font-weight:500}
+#modelLoads button:enabled:hover{border-color:var(--lime)}
+#badge{border-radius:24px;padding:5px 14px;background:var(--raised);color:var(--muted)}
+#badge.ready{background:var(--glow);color:var(--lime)}
 .metrics,.details{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:15px 0}
 .board section{padding:23px;background:var(--panel);border-radius:17px;border:1px solid var(--line);display:grid;align-content:start;gap:14px}
 .board h2{font-size:16px;letter-spacing:-.03em}
@@ -128,7 +137,7 @@ hr{border:none;border-top:1px solid var(--line);margin:20px 0}
 #toast{background:var(--raised);color:var(--ink);border-color:var(--edge)}
 @media(max-width:960px){#apiText{display:none}.metrics,.details{gap:9px}.board section{padding:16px}.bottom,#messages{width:calc(100% - 48px)}.board{width:96%}.board h2 span{display:block;margin-left:0}}
 @media(max-width:780px){header{height:57px;padding:0 10px;gap:6px}header .logo{width:72px;margin-right:4px}main{height:calc(100dvh - 57px)}nav a{padding:6px 9px;font-size:13px}#fresh span,#api{display:none}#fresh,#theme,#settings{padding:7px}.bottom,#messages{width:calc(100% - 28px)}.foot{font-size:11px;flex-wrap:wrap;gap:4px}textarea{font-size:16px}.metrics,.details{grid-template-columns:1fr}.board{width:92%;padding-top:24px}.board h2 span{display:inline;margin-left:8px}.metrics{grid-template-columns:1fr 1fr}.metrics section:last-child{grid-column:1/-1}.board canvas{height:50px}.board section{gap:9px}.board .between{font-size:12px;flex-wrap:wrap}.board .value strong{font-size:26px}.board h1{font-size:28px}.board .foot{flex-direction:column;align-items:start;gap:12px}.chat.empty{padding-bottom:6vh}.row{margin-bottom:21px}#messages:not(:empty){padding-top:24px}#composer{padding:13px 11px}#tokens{font-size:10px}.picker{font-size:12px}.line{gap:5px}}
-@media(max-width:480px){header .logo{width:60px;margin:0}header{gap:3px}.metrics{grid-template-columns:1fr}.board h2 span{font-size:13px}.foot{justify-content:center;flex-direction:column}#tokens{max-width:68px;text-align:right}}
+@media(max-width:480px){header .logo{width:60px;margin:0}header{gap:3px}.metrics{grid-template-columns:1fr}.board h2 span{font-size:13px}.foot{justify-content:center;flex-direction:column}#tokens{text-align:right}}
 
 .reason{margin:12px 0 16px;padding:12px 15px;background:var(--surface);border:1px solid var(--line);border-radius:12px;color:var(--muted);font-size:14px}
 .reason summary{cursor:pointer;user-select:none;font-weight:600;color:var(--ink)}
@@ -140,3 +149,19 @@ hr{border:none;border-top:1px solid var(--line);margin:20px 0}
 .assistant .codebox pre{padding:17px 18px;border:0;border-radius:0;margin:0;background:transparent;white-space:pre;overflow:auto;line-height:1.65;tab-size:4;color:var(--ink)}
 .assistant code{font-family:var(--mono)}
 .assistant :not(pre)>code{background:var(--raised);border-radius:5px;padding:2px 5px;font-size:.9em;color:var(--ink)}
+
+@media(max-width:780px){
+ .modelActions,#modelLoads{gap:6px}
+ .modelActions button,#badge{padding:6px 9px}
+ .monitorHead{align-items:flex-start}
+ #chatModel{font-size:12px;padding:5px 4px}
+}
+@media(max-width:480px){
+ .picker span{display:none}
+ #tokens{display:none}
+ .line .spacer{display:none}
+ #submit{margin-left:auto;flex-shrink:0}
+ #chatModel{min-width:0}
+ .modelActions{width:100%}
+}
+@media(max-width:360px){header .logo{display:none}}

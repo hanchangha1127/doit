@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>doit · Nano</title>
+<title>doit · Chat</title>
 <link rel="icon" href="/doit.png">
 <link rel="stylesheet" href="/style.css">
 <script src="/app.js" defer></script>
@@ -28,27 +28,28 @@
  <div class="spacer"></div>
  <button id="api" title="Copy local API URL"><span id="apiText"></span><svg><use href="#copy"/></svg></button>
  <button id="theme" aria-label="Switch theme"></button>
- <button id="settings" aria-label="Inference settings" title="Inference settings"><svg><use href="#tune"/></svg></button>
- <button id="fresh" title="New chat" aria-label="New chat"><svg><use href="#new"/></svg><span>New chat</span></button>
+ <button disabled id="settings" aria-label="Inference settings" title="Inference settings"><svg><use href="#tune"/></svg></button>
+ <button disabled id="fresh" title="New chat" aria-label="New chat"><svg><use href="#new"/></svg><span>New chat</span></button>
 </header>
 <main>
 <section id="chatPage" class="chat empty">
  <div id="scroll">
-  <div id="welcome"><img src="/doit.png" alt="doit"><div>NemoChonk Nano <span class="size">95B</span></div></div>
+  <div id="welcome"><img src="/doit.png" alt="doit"><div><span id="welcomeName"></span><span class="size" id="welcomeSize" hidden></span></div></div>
   <div id="messages" role="log" aria-live="polite"></div>
  </div>
  <div class="bottom">
-  <div id="progress" role="status"></div>
+  <div class="composerMeta"><div id="progress" role="status"></div></div>
   <div id="composer">
    <div id="attachment" hidden><img id="thumbnail" alt="Attachment"><button id="remove" aria-label="Remove image">×</button></div>
-   <textarea rows="1" id="prompt" aria-label="Message" placeholder="Message Nano…"></textarea>
+   <textarea rows="1" id="prompt" aria-label="Message" placeholder="Message…" disabled></textarea>
    <div class="line">
     <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>
-    <button id="attach" aria-label="Attach image" title="Enable vision to attach an image"><svg><use href="#photo"/></svg></button>
-    <label class="picker">Thinking<select id="thinking" aria-label="Thinking"><option value="off">Off</option><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select></label>
+    <button disabled id="attach" aria-label="Attach image" title="Enable vision to attach an image"><svg><use href="#photo"/></svg></button>
+    <select id="chatModel" aria-label="Chat model" title="Changing models starts a new chat" disabled hidden><option>Loading…</option></select>
+    <label class="picker"><span>Thinking</span><select disabled id="thinking" aria-label="Thinking"><option value="off">Off</option><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select></label>
     <div class="spacer"></div>
     <span id="tokens"></span>
-    <button id="submit" aria-label="Send message"><svg><use href="#send"/></svg></button>
+    <button disabled id="submit" aria-label="Send message"><svg><use href="#send"/></svg></button>
    </div>
   </div>
   <div class="foot"><span><i id="statusDot"></i><span id="status">Connecting</span></span><span class="mono" id="ppTg"></span></div>
@@ -56,7 +57,14 @@
 </section>
 <section id="monitorPage" hidden>
  <div class="board">
-  <div class="between"><div><div class="eyebrow">NEMOCHONK NANO · 95B</div><h1>Monitor</h1></div><span id="badge">Waiting</span></div>
+  <div class="between monitorHead">
+   <div><div class="eyebrow" id="monitorModel"></div><h1>Monitor</h1></div>
+   <div class="modelActions">
+    <span id="badge" role="status">Connecting</span>
+    <div id="modelLoads"></div>
+    <button id="power" disabled>Load model</button>
+   </div>
+  </div>
   <div class="metrics">
    <section><h2>PP <span>Prompt processing</span></h2><div class="value"><strong id="pp">—</strong> <small id="ppUnit">tok/s</small></div>
     <canvas id="ppChart" aria-label="Prompt processing speed"></canvas>
@@ -98,7 +106,7 @@
     <div class="between"><span>Output tokens</span><b id="generated">—</b></div>
    </section>
   </div>
-  <div class="between foot"><span id="monitorFoot"></span><button id="power">Load model</button></div>
+  <div class="between foot"><span id="monitorFoot"></span></div>
  </div>
 </section>
 </main>
