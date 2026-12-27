@@ -10,6 +10,8 @@ The 64 GiB Windows test machine loaded all 512 draft experts. A 26-token prompt 
 
 With both DT folders beside the project, run `python server.py --model doit-flash` or use the dropdown to switch from Nano. A non-default folder can be specified with `--flash-dir PATH`. To run the small GPU kernel comparison without a running model server, use `python validate_flash_gpu.py --model-dir PATH`.
 
+![The Flash selector in the local chat interface](assets/flash-chat.png)
+
 ## Verified payload
 
 | File | Bytes | Tensors |
