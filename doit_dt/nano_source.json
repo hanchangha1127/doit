@@ -1,0 +1,81 @@
+{
+  "id": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "sha": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "siblings": [
+    {
+      "rfilename": ".gitattributes",
+      "blobId": "ed18453a3dbda4c3ae158368dc6a42bf6488d24c",
+      "size": 1567
+    },
+    {
+      "rfilename": "LICENSE.md",
+      "blobId": "a0e01412ef0def8fae1dc2772b80685783f19c87",
+      "size": 3010
+    },
+    {
+      "rfilename": "README.md",
+      "blobId": "0affa4da38b0f526bd3081d5b7bbee5cbda55d10",
+      "size": 15310
+    },
+    {
+      "rfilename": "consolidated-00001-of-00004.safetensors",
+      "blobId": "fb08cf9f7223770ffdeb040328f4ee8d08d265b3",
+      "size": 19998636842,
+      "lfs": {
+        "sha256": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+        "size": 19998636842,
+        "pointerSize": 136
+      }
+    },
+    {
+      "rfilename": "consolidated-00002-of-00004.safetensors",
+      "blobId": "3a3ba23bf73fa70979246b83c9a0885fe0f9d842",
+      "size": 19978548978,
+      "lfs": {
+        "sha256": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+        "size": 19978548978,
+        "pointerSize": 136
+      }
+    },
+    {
+      "rfilename": "consolidated-00003-of-00004.safetensors",
+      "blobId": "d998a1fe93e5a4a1dabd31723f02cbef115b448d",
+      "size": 19998712196,
+      "lfs": {
+        "sha256": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+        "size": 19998712196,
+        "pointerSize": 136
+      }
+    },
+    {
+      "rfilename": "consolidated-00004-of-00004.safetensors",
+      "blobId": "35a2da7f086e5391665b01d118b089c861d72059",
+      "size": 3314684526,
+      "lfs": {
+        "sha256": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+        "size": 3314684526,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "consolidated.safetensors.index.json",
+      "blobId": "d87754a3392d0d271fc619a5ebff6e9aa4e75761",
+      "size": 5169469
+    },
+    {
+      "rfilename": "params.json",
+      "blobId": "78f3dd24695a9b8bd2a19b6613fedd5a44ce8b7a",
+      "size": 3908
+    },
+    {
+      "rfilename": "tekken.json",
+      "blobId": "a95a0860a295a1e7f31f7d502b557b4f630bde88",
+      "size": 33528416,
+      "lfs": {
+        "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+        "size": 33528416,
+        "pointerSize": 133
+      }
+    }
+  ]
+}

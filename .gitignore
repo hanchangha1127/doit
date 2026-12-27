@@ -1,0 +1,14 @@
+/.venv/
+/.runtime/
+__pycache__/
+.ruff_cache/
+*.py[cod]
+*.dt
+*.part
+*.safetensors
+*.partial/
+*.log
+/reports/*.jsonl
+/reports/bench-*.json
+.DS_Store
+.env

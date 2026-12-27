@@ -1,0 +1,17 @@
+{
+  "answer": "black",
+  "time": 26.95673070003977,
+  "prompt_tokens": 2463,
+  "prefill_tps": 93.24761851714142,
+  "ttft": 26.45272709999699,
+  "prefill_gpu_average": 55.40242754283317,
+  "prefill_gpu_samples": 51,
+  "prefill_gpu_above80": 11,
+  "reads": 3738,
+  "read_bytes": 12493651968,
+  "cache_slots": 143,
+  "preloaded": 9448,
+  "group_savings": 704468,
+  "ram_slots": 4313,
+  "tile": 4096
+}

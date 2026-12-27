@@ -1,0 +1,59 @@
+# Nano measurements
+
+These numbers describe this machine and workload. They do not predict another system's sustained throughput. The engine ran on Windows, Radeon 8060S (gfx1151), Ryzen AI MAX+ 395 and 64 GiB of shared memory. The initial model files were on a USB-connected FireCuda 520 SSD. A later run used an extra copy of the experts on an internal NVMe.
+
+## Prompt processing
+
+The same 2,463-token retrieval prompt asked for the color assigned to item 326. All three requests returned the correct word, `black`. They used greedy sampling, Thinking Off and the one-candidate MTP path. Each run used 143 GPU expert slots per layer. Available host RAM, preload counts and Windows file cache state varied across runs. Repeated startup and cache state mean these are engineering observations, not controlled isolated speedups.
+
+| Maximum prompt tile | PP in tok/s | Time to first token | File bytes requested | Mean GPU during PP | Samples ≥80% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [192](../reports/pp-before.json) | 38.15 | 64.57 s | 66.47 GB | 28.1% | 0/127 |
+| [2,048](../reports/pp-after.json) | 75.58 | 32.62 s | 19.56 GB | 47.0% | 6/64 |
+| [4,096](../reports/pp-4096.json) | 93.25 | 26.45 s | 12.49 GB | 55.4% | 11/51 |
+
+`python bench_http.py` sends the test to an idle server. Set `--prefill-chunk` when starting the server for each comparison. The configured tile is an upper bound. Vision or low available graphics memory may reduce it to 768 or 2,048 tokens, increasing file traffic. Larger tiles let the runtime group more tokens by expert and read each required record once per tile. The GPU kernel keeps the GDP recurrent row live over a whole tile. Prompt indexing and routing use the CPU and GPU. A four-worker read pool and pinned buffers overlap file access with ready expert work.
+
+PP excludes reused input tokens. TG includes generated thinking tokens and excludes first-token latency. Windows utilization is the maximum of the server process's compute and 3D engine counters sampled approximately every 500 ms. File bytes requested include operating system cache hits and are not physical SSD traffic. **Sustained 80% GPU utilization was not achieved.** No synthetic busywork is added to the inference loop.
+
+## Long prompt and memory pressure
+
+A separate test used 660 color records, 4,044 prompt tokens, and a two-token answer including EOS. The expected answer was `black`. Both runs returned that answer. The larger prefill used 4,098 requested expert records instead of 16,831. At startup, more than 9,300 records were preloaded across the GPU and host in each run.
+
+| Startup state | Selected tile | PP in tok/s | Time to first token | Requested bytes | Mean PP GPU | Samples ≥80% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [After toggling vision](../reports/pp-long-final.json) | 768 | 52.73 | 76.71 s | 56.25 GB | 34.2% | 0/150 |
+| [Fresh text-only start](../reports/pp-long-native.json) | 4,096 | 109.59 | 36.94 s | 13.70 GB | 70.0% | 33/72 |
+
+The driver reported about 1.27 GiB free directly after the vision toggle and 5.57 GiB after a fresh start. The smaller tile was a memory guard. This comparison changes the available memory and cache state as well as the tile. For a repeated test, use `python bench_http.py --items 660`. The result describes prompt processing only. Two generated tokens do not characterize sustained decode speed.
+
+A longer web request with the High preset on this PC generated 347 tokens including the thinking span. The measured generation rate was 5.86 tok/s after the first token, with 48.8% mean TG GPU utilization. 128 of 219 MTP candidates were accepted. This is a single observation. The page shows process activity rather than total device utilization on Windows.
+
+### Internal NVMe
+
+With an identical, SHA-256-checked expert file on the internal NVMe, GPU residency increased to 245 records per layer. A new run of the 4,044-token prompt reached **126.76 PP tok/s**, with the first token in **31.94 s**. The average prefill GPU engine reading was **68.3%**, with 32 of 62 samples at or above 80%. The answer was correct. The one decode sample from this two-token answer is insufficient for a sustained TG claim. This run also changed the GPU budget, enabled the vision weights and used the 1M context setting. The timing difference cannot be attributed solely to storage. See [the measured run](../reports/pp-nvme.json).
+
+The Windows memory policy for gfx1151 uses the smaller of the available WDDM process budget and the ROCm total minus PyTorch reservations. In this run the driver reported about 26.65 GiB of shared GPU memory. Dedicated and shared counters describe the same underlying allocations as the tensor panel from different accounting perspectives. Do not add the three numbers.
+
+A separate code generation check with a Low per-request override streamed 62 tokens including 44 thinking tokens. It produced a Python function and accepted 27 of 34 draft proposals. Measured TG was 5.62 tok/s and mean TG GPU utilization was 32.9%. The 80% sustained target remains open for both phases.
+
+## Cache replay
+
+[Replay report](../reports/cache-replay.json). Five short synthetic requests covered arithmetic, Korean, Python, a repeated question and an image. The original route trace had 54,110 choices. At 128 entries per layer the LRU baseline requested 10,814 records. Frequency with a 0.98 decay per batch requested 9,518 records, about 12.0% fewer. Hits rose from 68.25% to 73.23%. In a separate live run both policies produced identical answers on these prompts. Fewer requested records did not guarantee lower total time.
+
+For a fresh calibration, stop the normal server before running the offline benchmark. Use only non-private test inputs. The warm profile contains aggregate counts from the included five prompts. Keep it separate from runtime conversations.
+
+```bash
+python bench_nano.py /models/nano-dt --no-prefix --vision --policy lru --trace reports/routes.jsonl
+python replay_cache.py reports/routes.jsonl --output reports/replay-local.json
+```
+
+`calibrate.py reports/routes.jsonl` replaces the local `doit_runtime/warm.json` histogram. This is optional. The normal server never writes an input trace.
+
+## Verification limits
+
+- Four reconstructed safetensors files matched the pinned upstream digests. File correctness and inference parity are different tests.
+- The grouped expert kernel was checked against a separate unpack-and-multiply calculation. The fused recurrent update was compared to a PyTorch loop.
+- A synthetic index selection and gather reached 1,048,576 stored positions for one layer. A 4,044-token retrieval prompt was also tested end to end. No test here establishes 1M end-to-end speed, quality or memory fit.
+- This implementation keeps BF16 K/V pages and BF16 index keys. Below the sparse threshold it attends to all valid causal positions. At longer lengths the learned indexer selects up to 2,048 keys per query. More host memory is reclaimed from the cache as context grows.
+- The Linux loader and shell launcher are provided for compatible ROCm systems. Hardware measurements in this document are from Windows only.

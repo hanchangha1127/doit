@@ -1,0 +1,22 @@
+{
+  "answer": "black",
+  "time": 32.23654459998943,
+  "prompt_tokens": 4044,
+  "prefill_tps": 126.76336452375088,
+  "ttft": 31.94492320000427,
+  "prefill_gpu_average": 68.2781605075804,
+  "prefill_gpu_samples": 62,
+  "prefill_gpu_above80": 32,
+  "reads": 4253,
+  "read_bytes": 14214955008,
+  "cache_slots": 245,
+  "preloaded": 8787,
+  "group_savings": 1162158,
+  "ram_slots": 870,
+  "tile": 4096,
+  "free_before_request": 5047697408,
+  "reusable_before_request": 316810240,
+  "expert_drive": "C:",
+  "shared_used": 28619747328,
+  "gpu_allocated": 37702458368
+}

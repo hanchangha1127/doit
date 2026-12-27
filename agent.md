@@ -1,0 +1,150 @@
+# doit operator guide
+
+This guide covers Windows PowerShell and Ubuntu Bash. Run commands from the repository root. The website and local API use the same process and the same Nano model. Model preparation works with the Python standard library. Inference additionally requires PyTorch for ROCm, HIP RTC and the packages in `requirements.txt`.
+
+## 1. Check the host
+
+- Target the [Mistral Nano preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) at revision `001e8a39c5a0559a4da5683056bcc5547f0a2a18`. Confirm the [model terms](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) apply to your use.
+- Use a 64-bit operating system, Python 3.12, and a compatible AMD RDNA 3/4 GPU. The tested Windows setup uses Radeon 8060S, gfx1151, 64 GiB unified memory and PyTorch 2.13.0+rocm10.0.0. The engine uses PyTorch's `torch.cuda` interface to HIP.
+- Install the driver, ROCm-enabled PyTorch and matching HIP RTC following [AMD's PyTorch instructions](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html). Check the [Windows compatibility table](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/windows/windows_compatibility.html) or [Linux table](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/compatibility/compatibilityryz/native_linux/native_linux_compatibility.html).
+- Keep 130 GB available for the source and converted set together. For a separate restore, add another 64 GB. Use an SSD. Prefer a fast internal NVMe for the expert file when available.
+- Avoid counting shared GPU memory twice. The runtime probes GPU and host availability, then populates a GPU cache and a separate RAM cache. Setting `--slots` to a positive number overrides automatic residency and disables the extra host preload. Use `--slots 0` for automatic allocation.
+
+## 2. Create the environment
+
+Run the setup under a Python interpreter where AMD PyTorch already works. Using `--system-site-packages` makes that installation available in the local environment.
+
+### Windows
+
+```powershell
+python -m venv --system-site-packages .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -c "import torch; print(torch.version.hip, torch.cuda.get_device_properties(0))"
+.\.venv\Scripts\python.exe -c "from doit_runtime.kernels import Wave32; Wave32(); print('HIP RTC ready')"
+```
+
+The Windows loader searches the ROCm SDK package and PyTorch library directories for the HIP runtime and RTC DLLs. No external GPU polling command is needed.
+
+### Ubuntu
+
+```bash
+python3.12 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -c "import torch; print(torch.version.hip, torch.cuda.get_device_properties(0))"
+.venv/bin/python -c "from doit_runtime.kernels import Wave32; Wave32(); print('HIP RTC ready')"
+```
+
+Check that the current account can use the ROCm device. Linux library resolution checks Python package paths, the PyTorch library directory, `ROCM_PATH` or `/opt/rocm`, and the system loader. If ROCm is installed elsewhere, set `ROCM_PATH` to the matching SDK root. Linux GPU activity comes from readable DRM `gpu_busy_percent` counters. A missing counter is shown as unavailable. Ubuntu GPU execution is pending hardware validation.
+
+## 3. Download and convert
+
+Use [the download page](docs/download.md) for the exact URLs, expected sizes and directory names. The commands below use `python` as shorthand for your selected interpreter. The model tools only use Python's standard library.
+
+```bash
+python -m doit_dt prepare
+```
+
+1. With an existing DT destination, `prepare` verifies that set and leaves it in place.
+2. Otherwise it finds the ten original files beside the repository. Existing files are checked against the pinned manifest. Downloads are public and do not require a stored API token.
+3. The downloader uses up to four connections, verifies lengths and hashes, and resumes its own `.part` files using HTTP byte ranges. A partial file is renamed only after validation. On a failed hash, inspect the named file. Preserve or quarantine it outside the destination before retrying.
+4. Conversion writes to a sibling directory ending in `.partial`. It checks tensor shapes, offsets, model ID, layout, completeness and scale packing.
+5. Verification reads all three containers, validates the directory and payload hashes, then reconstructs the original four file streams in memory a block at a time. Their SHA-256 hashes must match the source revision. The final directory is published only after verification.
+
+For a custom parent or a pre-downloaded source, specify explicit paths. Use `pack` to skip network access.
+
+```powershell
+python -m doit_dt pack --source 'F:\NemoChonk-Nano-95B-A7B-Preview' --model-dir 'F:\NemoChonk-Nano-95B-A7B-Preview-DT-Native'
+```
+
+```bash
+python -m doit_dt prepare --source /models/nano-original --model-dir /models/nano-dt
+python -m doit_dt inspect --model-dir /models/nano-dt
+python -m doit_dt verify --model-dir /models/nano-dt --report /models/nano-verified.json
+```
+
+To restore all ten original files, point `--output` at a **new** directory. The four binary files are streamed from DT data. The original tokenizer, license, card, index and configuration are restored from the embedded resources.
+
+```bash
+python -m doit_dt restore --model-dir /models/nano-dt --output /models/nano-restored
+```
+
+Do not publish an incomplete directory. If a conversion was interrupted, inspect the stage. A fully written stage can be checked with `verify --model-dir <stage>`. Preserve an incomplete stage under a different name before retrying. Raw downloads resume by byte range. The DT writer starts a new conversion.
+
+## 4. Start the engine
+
+| Task | PowerShell | Ubuntu |
+| --- | --- | --- |
+| Prepare and start using defaults | `.\run.ps1 -Prepare` | `bash run.sh --prepare` |
+| Start an already converted set | `.\run.ps1` | `bash run.sh` |
+| Custom model directory | `.\run.ps1 -ModelDir 'D:\models\nano'` | `bash run.sh --model-dir /models/nano-dt` |
+
+For explicit overrides, use your environment's Python to run `server.py --model-dir PATH --port 8080 --slots 0 --policy slow --prefill-chunk 4096`. Pick a smaller chunk on devices with less available memory. Run only one engine for a given GPU during measurements.
+
+### Separate SSD for the experts
+
+You can keep the complete model set on one disk and use a verified copy of `nano-experts.dt` on a faster disk. Allow another 49,628,053,504 bytes. Check the full SHA-256 against [the report](reports/nano-native.json) before using a copy. The loader checks that the copy and original headers and directories match. It reads expert payloads from the selected copy. Both folders must remain accessible.
+
+```bash
+python server.py --model-dir /models/nano-dt --expert-dir /fast/nano
+```
+
+For a local preference with the default model directory, put `{"expert_dir":"C:/models/fast"}` in `.runtime/local.json`. Use the path to the directory, with forward slashes. The command-line option takes priority. Monitor shows the expert drive on Windows. This setting is excluded from the source archive. Local settings can be passed explicitly using `--settings-file settings.json` with keys from `/api/settings`.
+
+The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch reservations. Monitor separates device tensors from dedicated and shared GPU memory used by the process. These counters overlap. Do not add them together to estimate free RAM.
+
+**Startup order.** The worker opens the DT files, compiles the HIP kernels, loads text and MTP tensors, and populates expert caches. The web server binds to `127.0.0.1` only after the preload succeeds. Wait for `Nano DT ready`. If startup fails, read the first exception in the terminal. The address is intentionally unavailable while loading.
+
+- [Chat](http://127.0.0.1:8080/chat) has a message composer, a Thinking menu, and no example prompts.
+- [Monitor](http://127.0.0.1:8080/monitor) shows PP, TG, GPU activity, memory, file-read requests, expert hits, MTP acceptance and token counts. Switching tabs within the app keeps the conversation in memory. Reloading the page clears the UI conversation.
+- The theme button switches between light and dark and remembers the choice in the browser. The settings button changes the running engine. Session settings reset on restart.
+- MTP starts enabled. The model includes a shared draft head with a configured depth of three. The default MTP3 setting checks up to three sequential candidates together. Select MTP1, MTP2 or MTP3 under Draft depth. Use `mtp_depth` 0–3 in an API request to override the depth for that request. A rejected candidate rolls the recurrent and attention states back to the last committed position.
+- Vision starts disabled. Enable it before attaching an image. One PNG, JPEG or WebP image up to 8 MiB and 16 million pixels is accepted per request. Use a new chat to replace the image. The tokenizer's image processor converts pixels to patches.
+- Choose 16K, 32K, 64K, 128K, 256K, 512K or 1M. The default is 131,072 tokens. This is a combined prompt and generation budget. Long inputs can be slow. The upper setting is not a throughput or full-context quality guarantee.
+- The model's official reasoning levels are Low, High and Max. High is the default. Off is a local direct-answer template using an empty thinking span. Thinking tokens consume the context budget. The chat page streams Nano's thinking text in a collapsible panel. Final answers and fenced code blocks are separate. Only the final answer is added to subsequent messages. Off requests a direct answer.
+- Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload model** on Monitor. Loading again reinitializes the runtime and caches.
+
+## 5. Call the local API
+
+The base URL is `http://127.0.0.1:8080/v1` and the model ID is `doit-nano`. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health
+Invoke-RestMethod http://127.0.0.1:8080/v1/models
+$body = @{
+    model = 'doit-nano'
+    messages = @(@{ role = 'user'; content = 'Name the capital of France.' })
+    reasoning_effort = 'off'
+    stream = $false
+} | ConvertTo-Json -Depth 6
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8080/v1/chat/completions -ContentType 'application/json; charset=utf-8' -Body $body
+```
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"doit-nano","messages":[{"role":"user","content":"What is 2+2?"}],"stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"off"}'
+```
+
+To receive the local model's separate thinking channel, send `"stream": true` and `"include_reasoning": true`. The server emits `delta.reasoning_content` separately from `delta.content`. With the default `include_reasoning=false` the API returns answer text only. An active browser tab needs a refresh after a web update. Save important conversations first.
+
+Streaming sends SSE `data:` events ending in `[DONE]`. Non-streaming returns a single completion object. The API supports text roles system, user and assistant, ending with a user turn. For images use a user content list containing a `text` part and an `image_url` part with an inline data URL. External URLs are rejected. Tool calls and multiple completions are unsupported.
+
+Defaults are `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The caller can override these per request. Set `temperature=0` for greedy evaluation. There is no output length control on the website. For API automation, optional `max_tokens` or `max_completion_tokens` can set an upper bound within the active context.
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/health` | GET | Readiness |
+| `/api/status` | GET | Live metrics and settings |
+| `/api/settings` | POST | Partial JSON update, e.g. `{"context":131072,"vision":false,"mtp":true,"thinking":"high"}` |
+| `/api/cancel` | POST | Stop an active generation at a safe boundary |
+| `/api/unload`, `/api/load` | POST | Release or reload the runtime |
+
+Use `Content-Type: application/json` and `{}` for control POSTs. Settings changes during a generation are rejected. The server uses the same settings for all local clients.
+
+## 6. Verification and performance
+
+Run `python -m unittest discover -s tests -v` with the runtime environment. For a GPU-only diagnostic, run `python validate_gpu.py --model-dir PATH` while the server is stopped. It checks the grouped expert path, compares the recurrent kernel with the PyTorch loop, and exercises index reads through 1M positions for one layer. Use `python bench_http.py` against an idle running server for the 2,463-token prompt check. The benchmark is an actual local request. Run `bench_nano.py` only with the server unloaded. See [benchmarks](docs/benchmarks.md) for the offline trace experiment and the limits of these measurements.
+
+## 7. Publishing
+
+Run `python source_archive.py ../doit-source.zip` with an unused output name to create a portable bundle. The archive is built from an explicit allow list and checked for CRC errors. The source archive excludes model payloads, temporary files, virtual environments and raw traces. Keep the model folders outside the source repository. The README points to the download page and the pinned Hugging Face revision. [Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native) is available. For future model releases, include all three verified files together with the original license, attribution, source revision, conversion settings and checksums. Publish model and code separately. Do not claim support for Flash or Q3/Q2/Q1 in this build.

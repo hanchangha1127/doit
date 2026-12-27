@@ -1,0 +1,148 @@
+"""Load the bundled HIP source via the same ROCm runtime as PyTorch."""
+
+import ctypes as c
+import ctypes.util
+import os
+from pathlib import Path
+import sys
+import torch
+
+P, I, S = c.c_void_p, c.c_int, c.c_size_t
+
+
+def check(rc, what):
+    if rc:
+        raise RuntimeError(f"{what} failed ({rc})")
+
+
+def runtime_libraries():
+    candidates = [Path(p) / "_rocm_sdk_core" for p in sys.path]
+    candidates += [Path(torch.__file__).parent, Path(os.getenv("ROCM_PATH", "/opt/rocm"))]
+    paths = [root / folder for root in candidates for folder in ("bin", "lib", "lib64")]
+
+    def load(name, pattern):
+        for folder in paths:
+            for path in sorted(folder.glob(pattern)):
+                if path.is_file():
+                    return c.CDLL(str(path))
+        if sys.platform.startswith("linux"):
+            result = c.util.find_library(name)
+            if result:
+                return c.CDLL(result)
+        raise RuntimeError(f"Could not find {name}. Install HIP RTC matching torch.version.hip.")
+
+    if sys.platform == "win32":
+        return load("amdhip64", "amdhip64_*.dll"), load("hiprtc", "hiprtc0*.dll")
+    return load("amdhip64", "libamdhip64.so*"), load("hiprtc", "libhiprtc.so*")
+
+
+class Wave32:
+    def __init__(self):
+        props = torch.cuda.get_device_properties(0)
+        arch = props.gcnArchName.split(":")[0]
+        if not arch.startswith(("gfx11", "gfx12")):
+            raise RuntimeError(f"Expected an RDNA wave32 device, found {arch}")
+        self.hip, rtc = runtime_libraries()
+        hip = self.hip
+        prog = P()
+        src = Path(__file__).with_name("mxfp4.hip").read_bytes()
+        check(
+            rtc.hiprtcCreateProgram(c.byref(prog), src, b"mxfp4.hip", 0, None, None),
+            "hiprtcCreateProgram",
+        )
+        try:
+            args = [b"--gpu-architecture=" + arch.encode(), b"-O3"]
+            status = rtc.hiprtcCompileProgram(prog, len(args), (c.c_char_p * len(args))(*args))
+            n = S()
+            if status:
+                rtc.hiprtcGetProgramLogSize(prog, c.byref(n))
+                msg = c.create_string_buffer(n.value + 1)
+                rtc.hiprtcGetProgramLog(prog, msg)
+                raise RuntimeError(msg.value.decode(errors="replace")[:1800])
+            check(rtc.hiprtcGetCodeSize(prog, c.byref(n)), "hiprtcGetCodeSize")
+            code = c.create_string_buffer(n.value)
+            check(rtc.hiprtcGetCode(prog, code), "hiprtcGetCode")
+        finally:
+            rtc.hiprtcDestroyProgram(c.byref(prog))
+        self.module, self.fn = P(), P()
+        check(hip.hipModuleLoadData(c.byref(self.module), code), "hipModuleLoadData")
+        check(
+            hip.hipModuleGetFunction(c.byref(self.fn), self.module, b"expert_linear"),
+            "hipModuleGetFunction",
+        )
+        self.gdp_fn = P()
+        self.four_fn = P()
+        check(
+            hip.hipModuleGetFunction(c.byref(self.four_fn), self.module, b"expert_four"), "expert_four"
+        )
+        check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
+        hip.hipModuleLaunchKernel.argtypes = [P] + [c.c_uint] * 7 + [P, P, P]
+
+    def gdp(self, q, k, v, beta, decay, state, *, capture=False):
+        n = len(q)
+        if not n or (capture and n > 4):
+            raise ValueError("Invalid GDP step count")
+        out = state.new_empty((n, *state.shape)) if capture else torch.empty_like(state)
+        y = q.new_empty((n, 24, 64))
+        xs = [t.float().contiguous() for t in (q, k, v, beta, decay, state)] + [out, y]
+        params = [P(t.data_ptr()) for t in xs] + [I(n), I(int(capture))]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.gdp_fn,
+                192,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                P(torch.cuda.current_stream().cuda_stream),
+                ptrs,
+                None,
+            ),
+            "gdp_batch",
+        )
+        return y, out
+
+    def __call__(self, bank, slots, x, grouped=False, packed_spans=False):
+        x = x.float().contiguous()
+        count = len(x) if packed_spans else slots.numel()
+        if packed_spans and (
+            not grouped or slots.ndim != 2 or slots.shape[1] != 3 or not 0 < len(slots) <= count
+        ):
+            raise ValueError("Invalid prompt spans")
+        if (
+            x.shape != (count if grouped else count // 10, 768)
+            or (not grouped and count % 10)
+            or not 0 < count < 65536
+            or bank.dtype != torch.uint8
+            or bank.shape[1] != 3342336
+            or slots.dtype != torch.int32
+            or not all(t.is_cuda and t.is_contiguous() for t in (x, bank, slots))
+        ):
+            raise ValueError("Invalid expert kernel inputs")
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        for second, width in enumerate((4096, 768)):
+            y = torch.empty((count, width), device="cuda", dtype=torch.float32)
+            mode = second if packed_spans else second + 2 * int(grouped)
+            params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [I(mode)]
+            ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+            check(
+                self.hip.hipModuleLaunchKernel(
+                    self.four_fn if packed_spans else self.fn,
+                    width // 8,
+                    len(slots) if packed_spans else count,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    ptrs,
+                    None,
+                ),
+                "expert_linear",
+            )
+            x = y
+        return y if grouped else y.view(-1, 10, 768)

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>doit · Nano</title>
+<link rel="icon" href="/doit.png">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<defs>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+<symbol id="new" viewBox="0 0 24 24"><path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M17 3a2.8 2.8 0 0 1 4 4L11 17l-5 1 1-5z"/></symbol>
+<symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+<symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+<symbol id="photo" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M3 16l5-5 4 4 3-3 6 6"/><circle cx="15" cy="8" r="1.5"/></symbol>
+<symbol id="send" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+<symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+<symbol id="moon" viewBox="0 0 24 24"><path d="M20.9 13.5A9 9 0 0 1 10.5 3.1a9 9 0 1 0 10.4 10.4Z"/></symbol>
+</defs></svg>
+<header>
+ <img class="logo" src="/doit.png" alt="doit">
+ <nav><a id="chatLink" href="/chat">Chat</a><a id="monitorLink" href="/monitor">Monitor</a></nav>
+ <div class="spacer"></div>
+ <button id="api" title="Copy local API URL"><span id="apiText"></span><svg><use href="#copy"/></svg></button>
+ <button id="theme" aria-label="Switch theme"></button>
+ <button id="settings" aria-label="Inference settings" title="Inference settings"><svg><use href="#tune"/></svg></button>
+ <button id="fresh" title="New chat" aria-label="New chat"><svg><use href="#new"/></svg><span>New chat</span></button>
+</header>
+<main>
+<section id="chatPage" class="chat empty">
+ <div id="scroll">
+  <div id="welcome"><img src="/doit.png" alt="doit"><div>NemoChonk Nano <span class="size">95B</span></div></div>
+  <div id="messages" role="log" aria-live="polite"></div>
+ </div>
+ <div class="bottom">
+  <div id="progress" role="status"></div>
+  <div id="composer">
+   <div id="attachment" hidden><img id="thumbnail" alt="Attachment"><button id="remove" aria-label="Remove image">×</button></div>
+   <textarea rows="1" id="prompt" aria-label="Message" placeholder="Message Nano…"></textarea>
+   <div class="line">
+    <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>
+    <button id="attach" aria-label="Attach image" title="Enable vision to attach an image"><svg><use href="#photo"/></svg></button>
+    <label class="picker">Thinking<select id="thinking" aria-label="Thinking"><option value="off">Off</option><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select></label>
+    <div class="spacer"></div>
+    <span id="tokens"></span>
+    <button id="submit" aria-label="Send message"><svg><use href="#send"/></svg></button>
+   </div>
+  </div>
+  <div class="foot"><span><i id="statusDot"></i><span id="status">Connecting</span></span><span class="mono" id="ppTg"></span></div>
+ </div>
+</section>
+<section id="monitorPage" hidden>
+ <div class="board">
+  <div class="between"><div><div class="eyebrow">NEMOCHONK NANO · 95B</div><h1>Monitor</h1></div><span id="badge">Waiting</span></div>
+  <div class="metrics">
+   <section><h2>PP <span>Prompt processing</span></h2><div class="value"><strong id="pp">—</strong> <small id="ppUnit">tok/s</small></div>
+    <canvas id="ppChart" aria-label="Prompt processing speed"></canvas>
+    <div class="between sub"><span>Input processed</span><b id="prefilled">—</b></div></section>
+   <section><h2>TG <span>Token generation</span></h2><div class="value"><strong id="tps">—</strong> <small>tok/s</small></div>
+    <canvas id="chart" aria-label="Token generation speed"></canvas>
+    <div class="between sub"><span>Time to first token</span><b id="ttft">—</b></div></section>
+   <section><h2>GPU <span>Utilization</span></h2><div class="value"><strong id="busy">—</strong> <small>%</small></div>
+    <canvas id="gpuChart" aria-label="GPU activity"></canvas>
+    <div class="between sub"><span>PP / TG average</span><b id="phaseAvgs">—</b></div></section>
+  </div>
+  <div class="details">
+   <section><h2>Hardware</h2><div id="gpuName" class="sub">Detecting GPU</div>
+    <div class="between"><span>GPU tensors</span><b id="gpu">—</b></div><div class="meter"><span id="gpuBar"></span></div>
+    <div class="between" id="dedicatedRow" hidden><span>Dedicated GPU</span><b id="dedicated">—</b></div>
+    <div class="between" id="sharedRow" hidden><span>Shared GPU</span><b id="shared">—</b></div>
+    <div class="meter" id="sharedMeter" hidden><span id="sharedBar"></span></div>
+    <div class="between"><span>System memory</span><b id="ram">—</b></div><div class="meter"><span id="ramBar"></span></div>
+    <div class="between"><span>CPU usage</span><b id="cpu">—</b></div></section>
+   <section><h2>Expert cache</h2><div class="between"><span>GPU hit rate</span><b id="hit">—</b></div>
+    <div class="meter"><span id="hitBar"></span></div>
+    <div class="between"><span>GPU / RAM</span><b id="cache">—</b></div>
+    <div class="between"><span>Host cache hits</span><b id="ramHits">—</b></div>
+    <div class="between" title="Includes reads served by the OS cache"><span id="readLabel">File reads</span><b id="read">—</b></div>
+    <div class="between"><span>Grouped routes saved</span><b id="saved">—</b></div>
+   </section>
+   <section><h2>Session</h2>
+    <div class="between"><span>Context window</span><b id="windowSize">—</b></div>
+    <div class="between"><span>Reused prefix</span><b id="prefix">—</b></div>
+    <div class="between"><span id="mtpLabel">MTP3 accepted</span><b id="mtpCount">—</b></div>
+    <div class="between" title="Output tokens per main model check, excluding the first token"><span>Tokens per check</span><b id="perCheck">—</b></div>
+    <div class="between"><span>Thinking tokens</span><b id="thought">—</b></div>
+    <div class="between"><span>Output tokens</span><b id="generated">—</b></div>
+   </section>
+  </div>
+  <div class="between foot"><span id="monitorFoot"></span><button id="power">Load model</button></div>
+ </div>
+</section>
+</main>
+<dialog id="config">
+ <div class="between"><h2>Inference settings</h2><button aria-label="Close" id="closePanel">×</button></div>
+ <label class="between">Context window <select id="context"><option value="16384">16K</option><option value="32768">32K</option><option value="65536">64K</option><option value="131072" selected>128K</option><option value="262144">256K</option><option value="524288">512K</option><option value="1048576">1M</option></select></label>
+ <label class="between">MTP <input type="checkbox" role="switch" id="mtp" checked></label>
+ <label class="between">Draft depth <select id="mtp_depth" aria-label="MTP draft depth"><option value="1">MTP1</option><option value="2">MTP2</option><option value="3" selected>MTP3</option></select></label>
+ <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
+ <hr>
+ <label class="between">Temperature <input type="number" min="0" max="2" step="0.01" value="1" id="temperature"></label>
+ <label class="between">Top P <input type="number" min="0.001" max="1" step="0.001" value="1" id="top_p"></label>
+ <label class="between">Min P <input type="number" min="0" max="1" step="0.001" value="0.005" id="min_p"></label>
+ <p class="sub" id="configInfo">Changes apply to local requests.</p>
+</dialog>
+<div id="toast" role="status" hidden></div>

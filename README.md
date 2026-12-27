@@ -1,0 +1,92 @@
+<p align="center"><img src="docs/assets/doit.png" alt="doit" width="310"></p>
+
+<h1 align="center">doit</h1>
+<p align="center">Local inference for Mistral 5 Nano on AMD GPUs with SSD-backed experts.</p>
+
+<p align="center">
+  <a href="https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native">Nano on Hugging Face</a> · <a href="https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native">Flash status</a> · <a href="docs/download.md">Download</a> ·
+  <a href="agent.md">Setup and operation</a> ·
+  <a href="docs/format.md">DT format</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a>
+</p>
+
+doit runs the Nano 95B preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
+  <img src="docs/assets/chat.png" alt="doit Chat with a Thinking selector and PP and TG readouts">
+</picture>
+
+## Model downloads
+
+- **[Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main)** · all three verified files, 63.33 GB. [Checksums](reports/nano-native.json).
+- **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · conversion pending. Check the model card for availability. The inference runtime currently supports Nano.
+- The original Nano weights can also be downloaded and converted locally with the commands below.
+
+## Quick start
+
+Use Python 3.12 with an AMD ROCm build of PyTorch and HIP RTC. See [the platform checks](agent.md#1-check-the-host) first. The tested device is a Radeon 8060S on Windows with 64 GiB of unified memory. The Ubuntu path has not been verified on hardware. This preview targets a single RDNA 3 or 4 GPU and one active chat request.
+
+**Windows PowerShell**
+
+```powershell
+python -m venv --system-site-packages .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\run.ps1 -Prepare
+```
+
+**Ubuntu**
+
+```bash
+python3.12 -m venv --system-site-packages .venv
+.venv/bin/python -m pip install -r requirements.txt
+bash run.sh --prepare
+```
+
+The first preparation downloads 63.33 GB from the [official Nano repository](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18), converts the weights locally, and verifies the reconstructed source files. Allow at least 130 GB of free disk space. For later starts, use `.\run.ps1` or `bash run.sh` without the preparation flag.
+
+Open [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monitor) after the terminal reports **Nano DT ready**. At startup, use the terminal for preload progress. A model unload button is available on Monitor.
+
+## Local API
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"doit-nano","messages":[{"role":"user","content":"What is 6 times 7?"}],"reasoning_effort":"off","stream":false}'
+```
+
+The web chat displays streamed thinking in a collapsible section and adds a copy button to each fenced code block. The API supports `GET /v1/models` and a subset of OpenAI-style `POST /v1/chat/completions`, including streaming. Use [agent.md](agent.md#5-call-the-local-api) for request parameters and limits.
+
+| Setting | Default |
+| --- | --- |
+| Context window | 128K, selectable from 16K to 1M |
+| Thinking | High · Low, High and Max from the model, plus a local Off preset |
+| Sampling | Temperature 1.0 · Top P 1.0 · Min P 0.005 |
+| Multi-token prediction | On, MTP3 with up to three target-verified draft candidates |
+| Vision | Off, loaded on demand |
+| Generation length | Remaining context, EOS or user stop. API callers can set a smaller limit |
+
+<details>
+<summary>Chat example with a collapsible thinking panel and code copying</summary>
+
+![Nano returning a Python function in a fenced code block](docs/assets/coding.png)
+
+This test used a per-request Low override while the global selector stayed on Off.
+</details>
+
+## Monitor
+
+![Monitor showing PP, TG, GPU activity, cache residency and session metrics](docs/assets/dashboard.png)
+
+PP measures uncached prompt processing. TG measures generated tokens after the first token, including any thinking tokens. The GPU counter reports the busiest compute or 3D engine of this process on Windows. Linux reports device-wide activity from DRM when available. File-read bytes count application requests, including reads the operating system satisfies from memory.
+
+## Scope
+
+- The converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
+- The runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
+- The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
+- Flash and new Q3, Q2 and Q1 conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
+
+## Model and attribution
+
+Weights are provided separately by Mistral under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/001e8a39c5a0559a4da5683056bcc5547f0a2a18/LICENSE.md). The converter embeds the original license in the core file. Review its terms before use or redistribution. The engine's model equations were checked against the [Mistral reference](https://github.com/mistral/Mistral5-NemoChonk-Preview) and [vLLM's Mistral 5 implementation](https://github.com/vllm-project/vllm/pull/75326).

@@ -1,0 +1,34 @@
+{
+  "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "profile": "nano-native-v1",
+  "architecture": "NemoChonk-Nano-95B-A7B",
+  "format": "doit.dt/1.0",
+  "files": {
+    "nano-core.dt": {
+      "size": 10365960192,
+      "sha256": "201c99715b4492311963ca365540565f9a473135cc3008603450b94e7f86027f",
+      "tensors": 1193
+    },
+    "nano-experts.dt": {
+      "size": 49628053504,
+      "sha256": "56ca5a0ab326d669755e1670a52bf018ed9977b47227675c2c4f742f306ccc44",
+      "tensors": 59392
+    },
+    "nano-vision.dt": {
+      "size": 3340304384,
+      "sha256": "5da2e08969f3db53bef9d89cf5f0ddd4059ef15fcd31f1922dc68d266dfbabfc",
+      "tensors": 276
+    }
+  },
+  "source_sha256": {
+    "consolidated-00001-of-00004.safetensors": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+    "consolidated-00002-of-00004.safetensors": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+    "consolidated-00003-of-00004.safetensors": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+    "consolidated-00004-of-00004.safetensors": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"
+  },
+  "tensors": 60861,
+  "expert_records": 14848,
+  "verified": true,
+  "preserved_source_files": 10
+}

@@ -1,0 +1,338 @@
+[
+  {
+    "slots": 128,
+    "policy": "fifo",
+    "requests": 54110,
+    "hits": 34786,
+    "hit_pct": 64.29,
+    "reads": 11926,
+    "bytes": 39860699136,
+    "by_prompt": {
+      "math": 3579,
+      "korean": 1728,
+      "code": 2447,
+      "repeat": 2279,
+      "image": 1893
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "lru",
+    "requests": 54110,
+    "hits": 36928,
+    "hit_pct": 68.25,
+    "reads": 10814,
+    "bytes": 36144021504,
+    "by_prompt": {
+      "math": 3576,
+      "korean": 1704,
+      "code": 2193,
+      "repeat": 1747,
+      "image": 1594
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "freq",
+    "requests": 54110,
+    "hits": 39614,
+    "hit_pct": 73.21,
+    "reads": 9518,
+    "bytes": 31812354048,
+    "by_prompt": {
+      "math": 3575,
+      "korean": 1624,
+      "code": 1981,
+      "repeat": 1024,
+      "image": 1314
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "fast",
+    "requests": 54110,
+    "hits": 37919,
+    "hit_pct": 70.08,
+    "reads": 10430,
+    "bytes": 34860564480,
+    "by_prompt": {
+      "math": 3575,
+      "korean": 1638,
+      "code": 2116,
+      "repeat": 1580,
+      "image": 1521
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "recent",
+    "requests": 54110,
+    "hits": 38933,
+    "hit_pct": 71.95,
+    "reads": 10001,
+    "bytes": 33426702336,
+    "by_prompt": {
+      "math": 3575,
+      "korean": 1617,
+      "code": 2032,
+      "repeat": 1339,
+      "image": 1438
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "balanced",
+    "requests": 54110,
+    "hits": 39576,
+    "hit_pct": 73.14,
+    "reads": 9555,
+    "bytes": 31936020480,
+    "by_prompt": {
+      "math": 3575,
+      "korean": 1618,
+      "code": 1978,
+      "repeat": 1042,
+      "image": 1342
+    }
+  },
+  {
+    "slots": 128,
+    "policy": "slow",
+    "requests": 54110,
+    "hits": 39626,
+    "hit_pct": 73.23,
+    "reads": 9518,
+    "bytes": 31812354048,
+    "by_prompt": {
+      "math": 3575,
+      "korean": 1618,
+      "code": 1978,
+      "repeat": 1025,
+      "image": 1322
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "fifo",
+    "requests": 54110,
+    "hits": 38669,
+    "hit_pct": 71.46,
+    "reads": 9597,
+    "bytes": 32076398592,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1324,
+      "code": 1961,
+      "repeat": 1317,
+      "image": 1444
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "lru",
+    "requests": 54110,
+    "hits": 39869,
+    "hit_pct": 73.68,
+    "reads": 8979,
+    "bytes": 30010834944,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1314,
+      "code": 1788,
+      "repeat": 1101,
+      "image": 1225
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "freq",
+    "requests": 54110,
+    "hits": 41292,
+    "hit_pct": 76.31,
+    "reads": 8106,
+    "bytes": 27092975616,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1369,
+      "code": 1584,
+      "repeat": 617,
+      "image": 985
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "fast",
+    "requests": 54110,
+    "hits": 40291,
+    "hit_pct": 74.46,
+    "reads": 8830,
+    "bytes": 29512826880,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1316,
+      "code": 1758,
+      "repeat": 1014,
+      "image": 1191
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "recent",
+    "requests": 54110,
+    "hits": 40714,
+    "hit_pct": 75.24,
+    "reads": 8587,
+    "bytes": 28700639232,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1348,
+      "code": 1693,
+      "repeat": 861,
+      "image": 1134
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "balanced",
+    "requests": 54110,
+    "hits": 41240,
+    "hit_pct": 76.22,
+    "reads": 8161,
+    "bytes": 27276804096,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1365,
+      "code": 1582,
+      "repeat": 658,
+      "image": 1005
+    }
+  },
+  {
+    "slots": 160,
+    "policy": "slow",
+    "requests": 54110,
+    "hits": 41292,
+    "hit_pct": 76.31,
+    "reads": 8114,
+    "bytes": 27119714304,
+    "by_prompt": {
+      "math": 3551,
+      "korean": 1365,
+      "code": 1582,
+      "repeat": 626,
+      "image": 990
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "fifo",
+    "requests": 54110,
+    "hits": 40415,
+    "hit_pct": 74.69,
+    "reads": 8501,
+    "bytes": 28413198336,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1079,
+      "code": 1790,
+      "repeat": 848,
+      "image": 1239
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "lru",
+    "requests": 54110,
+    "hits": 41588,
+    "hit_pct": 76.86,
+    "reads": 7662,
+    "bytes": 25608978432,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1038,
+      "code": 1477,
+      "repeat": 704,
+      "image": 898
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "freq",
+    "requests": 54110,
+    "hits": 42421,
+    "hit_pct": 78.4,
+    "reads": 7121,
+    "bytes": 23800774656,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1080,
+      "code": 1381,
+      "repeat": 326,
+      "image": 789
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "fast",
+    "requests": 54110,
+    "hits": 41805,
+    "hit_pct": 77.26,
+    "reads": 7576,
+    "bytes": 25321537536,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1042,
+      "code": 1458,
+      "repeat": 645,
+      "image": 886
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "recent",
+    "requests": 54110,
+    "hits": 42016,
+    "hit_pct": 77.65,
+    "reads": 7461,
+    "bytes": 24937168896,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1072,
+      "code": 1415,
+      "repeat": 534,
+      "image": 895
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "balanced",
+    "requests": 54110,
+    "hits": 42401,
+    "hit_pct": 78.36,
+    "reads": 7136,
+    "bytes": 23850909696,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1080,
+      "code": 1383,
+      "repeat": 338,
+      "image": 790
+    }
+  },
+  {
+    "slots": 192,
+    "policy": "slow",
+    "requests": 54110,
+    "hits": 42414,
+    "hit_pct": 78.38,
+    "reads": 7129,
+    "bytes": 23827513344,
+    "by_prompt": {
+      "math": 3545,
+      "korean": 1080,
+      "code": 1383,
+      "repeat": 332,
+      "image": 789
+    }
+  }
+]

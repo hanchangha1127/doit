@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.hip text eol=lf
+*.png binary
+*.dt binary
+*.py text eol=lf
