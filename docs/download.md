@@ -1,5 +1,7 @@
 # Download NemoChonk Nano for doit
 
+Looking for **Flash**? See the [Flash format, download and verification guide](flash.md).
+
 [Back to README](../README.md) · [Setup guide](../agent.md) · [Original files on Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18)
 
 The supported source is Mistral's public Nano preview. Check the [license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) before using the model. The repository contains the converter, tokenizer integration and runtime. Weights are fetched separately from the official revision.

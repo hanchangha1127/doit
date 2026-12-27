@@ -1,0 +1,43 @@
+{
+  "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+  "revision": "5941d164b2d55751022d52304750b9878eafac29",
+  "profile": "flash-native-v1",
+  "architecture": "NemoChonk-Flash-422B-A24B",
+  "format": "doit.dt/1.0",
+  "files": {
+    "flash-core.dt": {
+      "size": 33305919488,
+      "sha256": "f0a9b006e8c2be7bcac8c25703d4eaeea3deb219aa473adc120f0b5b03cd79f7",
+      "tensors": 1380
+    },
+    "flash-experts.dt": {
+      "size": 221612343296,
+      "sha256": "32aa49f97c62457ca954f8b8a88fd1bca329055086ac1cd7b5eaf1f730c15f96",
+      "tensors": 75776
+    },
+    "flash-vision.dt": {
+      "size": 3396403200,
+      "sha256": "019cb4023cb7513dcc2e893a237b8b6834b829aa9489e8de2ba2ccf48b2c52c3",
+      "tensors": 276
+    }
+  },
+  "source_sha256": {
+    "consolidated-00001-of-00013.safetensors": "fa8c9c0a6b449f620124dd01286dab9bac6fa60cfb39b351e529c3bb2686db84",
+    "consolidated-00002-of-00013.safetensors": "d572ce4404b6b8f483ff6dbb5086baa975ba455c5c3d396fdc5b30153dd14c03",
+    "consolidated-00003-of-00013.safetensors": "55e6dd20913bd090a9ca89611538aab7835b568786b13f6634aebb3223158ffc",
+    "consolidated-00004-of-00013.safetensors": "82bb28084b716142204bcea8345834e0f32d2513c264dc0b8463209bf299d4e3",
+    "consolidated-00005-of-00013.safetensors": "b060a2def6d09351e86be4cc6f5d825e10496bbb4bf1e7ca4e0235f1c5ac0ff5",
+    "consolidated-00006-of-00013.safetensors": "199e3d71231aed76c3dab089927ace85f574696a0fa648f836f8a67e4622a1b8",
+    "consolidated-00007-of-00013.safetensors": "1c51b1da42807a8ec62915c210636e09b2a0a392913455f57cc1cf8aee24f060",
+    "consolidated-00008-of-00013.safetensors": "2775c751a9aaeea0150cb5a7033ddd75ebddad097caa0c70fc5d2a9e1c61cbbe",
+    "consolidated-00009-of-00013.safetensors": "b18aa5d06a24a7df365d9b957cd93660c840e4cdabeddf1eade75278c38fa99e",
+    "consolidated-00010-of-00013.safetensors": "48306818eb55eaaa8b45973f49a178cede8ea132bc85f7820865c8240a89bd33",
+    "consolidated-00011-of-00013.safetensors": "b4aa6d438a0a2204f9e8879abab0c584c92dbfe43bbcbf3884378539e1e88788",
+    "consolidated-00012-of-00013.safetensors": "7d5a8025d713aa7ebeab3a70b39e5c6c8631a15ec3c766af33daf6e4dee620ce",
+    "consolidated-00013-of-00013.safetensors": "97b9152b6ad1a3af80d43fbc2bc3923c4afa15f07c0d80a2ba64942b3b213f37"
+  },
+  "tensors": 77432,
+  "expert_records": 18944,
+  "verified": true,
+  "preserved_source_files": 19
+}

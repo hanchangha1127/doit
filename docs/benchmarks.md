@@ -61,5 +61,5 @@ The [held-out routing replay](../reports/cache-adaptive.json) used 21,130 synthe
 - Four reconstructed safetensors files matched the pinned upstream digests. File correctness and inference parity are different tests.
 - The grouped expert kernel was checked against a separate unpack-and-multiply calculation. The fused recurrent update was compared to a PyTorch loop.
 - A synthetic index selection and gather reached 1,048,576 stored positions for one layer. A 4,044-token retrieval prompt was also tested end to end. No test here establishes 1M end-to-end speed, quality or memory fit.
-- This implementation keeps BF16 K/V pages and BF16 index keys. Below the sparse threshold it attends to all valid causal positions. At longer lengths the learned indexer selects up to 2,048 keys per query. More host memory is reclaimed from the cache as context grows.
+- Main K/V pages use BF16 or scaled FP8/FP4. MTP K/V and the attention index keys remain BF16. Below the sparse threshold it attends to all valid causal positions. At longer lengths the learned indexer selects up to 2,048 keys per query. More host memory is reclaimed from the cache as context grows.
 - The Linux loader and shell launcher are provided for compatible ROCm systems. Hardware measurements in this document are from Windows only.

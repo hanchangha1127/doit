@@ -4,7 +4,7 @@
 <p align="center">Local inference for Mistral 5 Nano on AMD GPUs with SSD-backed experts.</p>
 
 <p align="center">
-  <a href="https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native">Nano on Hugging Face</a> · <a href="https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native">Flash status</a> · <a href="docs/download.md">Download</a> ·
+  <a href="https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native">Nano on Hugging Face</a> · <a href="https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native">Flash on Hugging Face</a> · <a href="docs/download.md">Download</a> ·
   <a href="agent.md">Setup and operation</a> ·
   <a href="docs/format.md">DT format</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a>
@@ -20,7 +20,7 @@ doit runs the Nano 95B preview from three native `.dt` files. The engine preload
 ## Model downloads
 
 - **[Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main)** · all three verified files, 63.33 GB. [Checksums](reports/nano-native.json).
-- **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · conversion pending. Check the model card for availability. The inference runtime currently supports Nano.
+- **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · [Conversion and restore instructions](docs/flash.md) · [77,432 verified tensors](reports/flash-native.json). The inference runtime currently supports Nano.
 - The original Nano weights can also be downloaded and converted locally with the commands below.
 
 ## Quick start
@@ -87,7 +87,7 @@ PP measures uncached prompt processing. TG measures generated tokens after the f
 - The converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
 - The runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
 - The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
-- Flash and new Q3, Q2 and Q1 conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
+- Flash inference and new Q3, Q2 and Q1 weight conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
 
 ## License and attribution
 

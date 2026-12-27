@@ -1,0 +1,38 @@
+# Mistral 5 Flash · DT Native
+
+[Model repository](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native) · [Conversion report](../reports/flash-native.json) · [Original weights and license](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/5941d164b2d55751022d52304750b9878eafac29)
+
+Flash is supported by the conversion, inspection, verification and restore tools. The current inference runtime is Nano-specific. Flash requires different projection dimensions, router bias placement and kernel layouts.
+
+## Verified payload
+
+| File | Bytes | Tensors |
+| --- | ---: | ---: |
+| `flash-core.dt` | 33,305,919,488 | 1,380 |
+| `flash-experts.dt` | 221,612,343,296 | 75,776 |
+| `flash-vision.dt` | 3,396,403,200 | 276 |
+| **Total** | **258,314,665,984** | **77,432** |
+
+The Flash profile uses a 2 MiB prefix for each file. The expert directory contains 36 × 512 main experts followed by 512 MTP experts. Records start at byte 2,097,152, with a fixed 11,698,176-byte stride and 32 KiB alignment. Each expert retains the original MXFP4 payload and its scales.
+
+Six experts span two original source files. The converter maps their W1 and W2 pairs independently and stores each complete expert in one DT record. The verifier reconstructs the original source streams in their original order. All 13 reconstructed SHA-256 digests matched the published revision. This tests byte fidelity, not model execution.
+
+## CLI
+
+Run these commands in separate processes from the project root. Use a disk with room for the original 258.31 GB and the DT set. An additional full restore takes a further 258.31 GB. The converter only needs Python 3.12 and the standard library.
+
+```bash
+python -m doit_dt.flash prepare
+python -m doit_dt.flash inspect
+python -m doit_dt.flash verify
+```
+
+With a downloaded original, skip the network stage.
+
+```bash
+python -m doit_dt.flash pack --source /models/flash-original --model-dir /models/flash-dt
+python -m doit_dt.flash verify --model-dir /models/flash-dt
+python -m doit_dt.flash restore --model-dir /models/flash-dt --output /models/flash-restored
+```
+
+Custom paths are accepted on Windows as well. Output directories for pack and restore must be new. The source and output remain separate. A full verify streams the data without creating another copy. The original Mistral 5 Ecosystem Open-Weight License and attribution apply.
