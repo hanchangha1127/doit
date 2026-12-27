@@ -18,6 +18,7 @@ from .format import (
     SHARDS,
     SLOTS,
     STRIDE,
+    TENSOR_COUNT,
     align,
     expert_names,
     require,
@@ -77,7 +78,8 @@ def parse_resources(resources):
         require(pos + len(prefix) == FILES[name]["size"], f"{name}: inconsistent payload size")
         total += pos
     require(
-        total == index["metadata"]["total_size"] and len(weights) == len(index["weight_map"]) == 60861,
+        total == index["metadata"]["total_size"]
+        and len(weights) == len(index["weight_map"]) == TENSOR_COUNT,
         "Unexpected tensor count or size",
     )
     return weights
@@ -100,17 +102,25 @@ def source(path: Path):
 
 
 def expert_spans(weights):
-    """Validate all four raw tensors, including scale types and consecutive source ranges."""
+    """Return contiguous runs per expert in logical order, even across shard boundaries."""
     spans = []
     for slot in range(SLOTS):
         keys = expert_names(slot)
-        name, start = weights[keys[0]][:2]
+        runs = []
+        offset = 0
         for key, (_, shape, rel) in zip(keys, COMPONENTS):
+            name, start, n, dtype, stored_shape = weights[key]
             require(
-                weights[key] == (name, start + rel, tensor_size("U8", shape), "U8", shape),
+                (n, dtype, stored_shape, offset) == (tensor_size("U8", shape), "U8", shape, rel),
                 f"Unsupported expert tensor layout: {key}",
             )
-        spans.append((name, start, STRIDE))
+            if runs and runs[-1][0] == name and runs[-1][1] + runs[-1][2] == start:
+                runs[-1][2] += n
+            else:
+                runs.append([name, start, n, offset])
+            offset += n
+        require(offset == STRIDE, "Bad expert record size")
+        spans.append(runs)
     require(sum(".experts." in k for k in weights) == SLOTS * 4, "Unmapped routed experts")
     return spans
 

@@ -5,6 +5,10 @@ import json
 import math
 import struct
 from pathlib import Path
+from . import _variant
+
+FLASH = _variant == "flash"
+TENSOR_COUNT = 77432 if FLASH else 60861
 
 KIB = 1024
 MIB = KIB * KIB
@@ -12,7 +16,7 @@ HEADER_SIZE = 4096
 PAGE = 4096
 GRANULARITY = 65536
 TABLE = 65536
-DATA = MIB
+DATA = 2 * MIB if FLASH else MIB
 MAGIC = b"DOITDT\0\0"
 HEADER = struct.Struct("<8sHHHH16s16sQQQQQQ32s32s")
 RECORD = struct.Struct("<QIHHHHIQ32s")
@@ -51,6 +55,45 @@ LAYERS = (
     64,
     66,
 )
+if FLASH:
+    LAYERS = (
+        5,
+        7,
+        9,
+        12,
+        14,
+        16,
+        19,
+        21,
+        23,
+        26,
+        28,
+        30,
+        33,
+        35,
+        37,
+        40,
+        42,
+        44,
+        47,
+        49,
+        51,
+        53,
+        56,
+        58,
+        60,
+        63,
+        65,
+        67,
+        70,
+        72,
+        74,
+        77,
+        79,
+        81,
+        84,
+        86,
+    )
 ORDINAL = {v: i for i, v in enumerate(LAYERS)}
 MAIN_SLOTS = len(LAYERS) * PER_LAYER
 SLOTS = MAIN_SLOTS + PER_LAYER
@@ -61,17 +104,25 @@ COMPONENTS = (
     ("w2.weight", [768, 2048], 1671168),
     ("w2.weight_scale", [768, 128], 3244032),
 )
-MANIFEST = json.loads(Path(__file__).with_name("nano_source.json").read_bytes())
+if FLASH:
+    STRIDE = 11698176
+    COMPONENTS = (
+        ("w1.weight", [7168, 768], 0),
+        ("w1.weight_scale", [7168, 48], 5505024),
+        ("w2.weight", [1536, 3584], 5849088),
+        ("w2.weight_scale", [1536, 224], 11354112),
+    )
+MANIFEST = json.loads(Path(__file__).with_name(_variant + "_source.json").read_bytes())
 FILES = {f["rfilename"]: f for f in MANIFEST["siblings"]}
 SHARDS = sorted(n for n in FILES if n.endswith(".safetensors"))
 AUX = sorted(n for n in FILES if n not in SHARDS)
 INDEX = "consolidated.safetensors.index.json"
-PROFILE = "nano-native-v1"
+PROFILE = _variant + "-native-v1"
 BASE = {
     "repo": MANIFEST["id"],
     "revision": MANIFEST["sha"],
     "profile": PROFILE,
-    "architecture": "NemoChonk-Nano-95B-A7B",
+    "architecture": MANIFEST["id"].split("/")[-1].removesuffix("-Preview"),
     "format": "doit.dt/1.0",
 }
 MODEL = hashlib.sha256((BASE["repo"] + "@" + BASE["revision"]).encode()).digest()[:16]
@@ -88,7 +139,7 @@ def align(n, boundary):
 
 
 def filename(part):
-    return "nano-" + part + ".dt"
+    return _variant + "-" + part + ".dt"
 
 
 def tensor_size(dtype, shape):

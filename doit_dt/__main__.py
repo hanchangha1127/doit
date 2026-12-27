@@ -6,7 +6,7 @@ import json
 import shutil
 
 from .download import download
-from .format import FILES, PARTS, MANIFEST, require
+from .format import FILES, PARTS, MANIFEST, FLASH, require
 from .pack import pack
 from .reader import Part
 from .verify import verify
@@ -17,7 +17,7 @@ DEFAULT_DT = DEFAULT_RAW.with_name(DEFAULT_RAW.name + "-DT-Native")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="doit Nano DT-native tools")
+    parser = argparse.ArgumentParser(description=MANIFEST["id"] + " DT-native tools")
     sub = parser.add_subparsers(dest="cmd", required=True)
     for op in ("download", "prepare", "pack", "inspect", "verify", "restore"):
         cmd = sub.add_parser(op)
@@ -42,7 +42,7 @@ def main():
                 args.cmd == "prepare"
                 and args.source.resolve().anchor == args.model_dir.resolve().anchor
             ):
-                need += 63_334_318_080
+                need += 259_000_000_000 if FLASH else 63_334_318_080
             require(
                 shutil.disk_usage(args.source).free >= need, f"Insufficient space: {need} bytes needed"
             )

@@ -51,9 +51,10 @@ class Writer:
         if self.pos != offset:
             self.write(bytes(offset - self.pos))
 
-    def copy(self, fp, start, size):
+    def copy(self, fp, start, size, digest=None):
         fp.seek(start)
-        digest = hashlib.sha256()
+        if digest is None:
+            digest = hashlib.sha256()
         while size:
             block = fp.read(min(CHUNK, size))
             require(block, f"Short read in {fp.name}")
@@ -78,9 +79,11 @@ def write_part(part, stage, files, weights, resources, plan, spans):
         writer = Writer(output, part, length)
         if part == "experts":
             table = bytearray()
-            for slot, (shard, start, size) in enumerate(spans):
-                digest = writer.copy(files[shard], start, size)
-                table.extend(descriptor(slot, digest))
+            for slot, runs in enumerate(spans):
+                digest = hashlib.sha256()
+                for shard, start, size, _ in runs:
+                    writer.copy(files[shard], start, size, digest)
+                table.extend(descriptor(slot, digest.digest()))
             writer.finish(meta, SLOTS, table)
         else:
             for key, desc in meta["tensors"].items():

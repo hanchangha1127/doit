@@ -32,8 +32,17 @@ def verify(folder, restore=None):
                     if group == "tensors":
                         mapped[k] = (part, d)
             require(planned == part.meta and size == part.size, f"Invalid {role} layout")
-        slot_at = {(name, off): i for i, (name, off, _) in enumerate(spans)}
-        require(len(slot_at) == SLOTS, "Duplicate slot")
+        slot_at = {
+            (name, off): (i, n, rel) for i, runs in enumerate(spans) for name, off, n, rel in runs
+        }
+        require(len(slot_at) == sum(map(len, spans)), "Duplicate source span")
+        for i, runs in enumerate(spans):
+            if len(runs) > 1:
+                e.fp.seek(expert_offset(i))
+                require(
+                    hashlib.sha256(e.fp.read(STRIDE)).digest() == e.digest(i),
+                    f"Split expert {i} mismatch",
+                )
         if restore is not None:
             restore = Path(restore)
             restore.mkdir(exist_ok=False)
@@ -77,8 +86,12 @@ def verify(folder, restore=None):
                     location, expected = d["offset"], bytes.fromhex(d["sha256"])
                     seen.add(key)
                 else:
-                    slot = slot_at[(name, off)]
-                    location, n, expected, p = expert_offset(slot), STRIDE, e.digest(slot), e
+                    slot, n, rel = slot_at[(name, off)]
+                    location, expected, p = (
+                        expert_offset(slot) + rel,
+                        e.digest(slot) if n == STRIDE else None,
+                        e,
+                    )
                     seen.add(slot)
                 p.fp.seek(location)
                 check = hashlib.sha256()
@@ -91,7 +104,9 @@ def verify(folder, restore=None):
                     if dest:
                         dest.write(block)
                     remaining -= len(block)
-                require(check.digest() == expected, f"Tensor or expert mismatch: {key}")
+                require(
+                    expected is None or check.digest() == expected, f"Tensor or expert mismatch: {key}"
+                )
                 pos += n
             require(
                 pos == FILES[name]["size"] and h.hexdigest() == FILES[name]["lfs"]["sha256"],
