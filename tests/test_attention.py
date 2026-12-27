@@ -3,7 +3,9 @@
 import unittest
 import torch
 
-from doit_runtime.kv import pack, unpack, row_bytes
+from doit_runtime.kv import pack, unpack, row_bytes, fp_encode, fp_decode
+from doit_runtime.model import Nano
+from types import SimpleNamespace
 from doit_runtime.context import History, PAGE, trim_attention
 from doit_runtime.generate import DEFAULTS
 from server import options
@@ -24,13 +26,43 @@ class KVTests(unittest.TestCase):
         torch.manual_seed(8)
         a = torch.randn(120, 256, dtype=torch.bfloat16)
         a[0] = 0.0
-        for bits, bound in ((16, 0), (8, 0.008), (4, 0.125)):
+        for bits, bound in ((16, 0), (8, 0.033), (4, 0.125)):
             b = pack(a, bits)
             self.assertEqual(b.element_size() * b.nelement() * 2, len(a) * row_bytes(bits))
             c = unpack(b, bits)
             self.assertEqual(float(c[0].abs().sum()), 0)
             self.assertLessEqual(float((a - c).float().square().mean().sqrt()), bound)
             self.assertTrue(torch.isfinite(c).all())
+
+    def test_mtp_forced_bf16(self):
+        model = SimpleNamespace(
+            blocks=[(i, "*", "E", {}) for i in range(8)],
+            mtp={},
+            stats={},
+            attention_config=None,
+            kernel=SimpleNamespace(flash=None, pack_kv=None),
+        )
+        for bits in (8, 4, 16):
+            Nano.configure_attention(model, bits, True)
+            self.assertTrue(all(w["_kv_bits"] == bits for _, _, _, w in model.blocks))
+            self.assertEqual(model.mtp["_kv_bits"], 16)
+            self.assertEqual(model.stats["kv_bytes_per_token"], 8 * row_bytes(bits) + 1024)
+
+    def test_float_formats(self):
+        vals = torch.arange(256, dtype=torch.uint8)
+        torch.testing.assert_close(
+            fp_decode(vals, 8), vals.view(torch.float8_e4m3fn).float(), equal_nan=True
+        )
+        x = torch.linspace(-448, 448, 20001)
+        self.assertTrue(torch.equal(fp_encode(x, 8), x.to(torch.float8_e4m3fn).view(torch.uint8)))
+        grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+        levels = torch.cat((grid, -grid))
+        self.assertTrue(torch.equal(fp_encode(levels, 4), vals[:16]))
+        torch.testing.assert_close(fp_decode(vals[:16], 4), levels)
+        self.assertEqual(
+            fp_encode(torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]), 4).tolist(),
+            [0, 2, 2, 4, 4, 6, 6],
+        )
 
     def test_rollback_after_page_boundary(self):
         torch.set_num_threads(2)
@@ -56,9 +88,11 @@ def validate_device(kernel):
         peak = 0.0
         for n, m in ((1, 1), (4, 31), (4, 32), (4, 33), (32, 129), (9, 2048)):
             q = torch.randn((n, 16, 256), device="cuda")
-            k, v = [
-                pack(torch.randn(m, 256, dtype=torch.bfloat16, device="cuda"), bits) for _ in range(2)
-            ]
+            x = torch.randn(m, 768, dtype=torch.bfloat16, device="cuda")
+            k0, v0 = x[:, 256:512], x[:, 512:]
+            k, v = kernel.pack_kv(k0, v0, bits)
+            for raw, enc in ((k0, k), (v0, v)):
+                torch.testing.assert_close(enc.cpu(), pack(raw.cpu(), bits), atol=0, rtol=0)
             keys, values = unpack(k, bits).float(), unpack(v, bits).float()
             out = kernel.flash(q, k, v, bits)
             causal = torch.ones(n, m, device="cuda", dtype=torch.bool).triu(m - n + 1)

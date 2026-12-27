@@ -73,6 +73,8 @@ class Wave32:
             "hipModuleGetFunction",
         )
         self.gdp_fn = P()
+        self.pack_fn = P()
+        check(hip.hipModuleGetFunction(c.byref(self.pack_fn), self.module, b"pack_fp_kv"), "pack_fp_kv")
         self.flash_fns = {}
         for bits in (16, 8, 4):
             fn = P()
@@ -84,6 +86,45 @@ class Wave32:
         )
         check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
         hip.hipModuleLaunchKernel.argtypes = [P] + [c.c_uint] * 7 + [P, P, P]
+
+    def pack_kv(self, k, v, bits):
+        from .kv import width
+
+        if bits == 16:
+            return k, v
+        if (
+            k.ndim != 2
+            or not len(k)
+            or k.shape[1] != 256
+            or k.shape != v.shape
+            or k.stride() != v.stride()
+            or k.stride(1) != 1
+            or not k.is_cuda
+            or k.device != v.device
+            or k.dtype != torch.bfloat16
+            or v.dtype != k.dtype
+        ):
+            raise ValueError("Unsupported KV packing layout")
+        buf = torch.empty((len(k), 2, width(bits)), device=k.device, dtype=torch.uint8)
+        params = [P(t.data_ptr()) for t in (k, v, buf)] + [I(k.stride(0)), I(bits)]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.pack_fn,
+                len(k),
+                2,
+                1,
+                256,
+                1,
+                1,
+                0,
+                P(torch.cuda.current_stream().cuda_stream),
+                ptrs,
+                None,
+            ),
+            "pack_fp_kv",
+        )
+        return buf[:, 0], buf[:, 1]
 
     def flash(self, q, k, v, bits, ids=None, gathered=False):
         from .kv import width

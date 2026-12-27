@@ -110,7 +110,8 @@ async function poll(){
   $("mtpHits").textContent=d.mtp_routes?(100*d.mtp_hits/d.mtp_routes).toFixed(1)+"%":"—";
   $("mtpReads").textContent=d.mtp_routes?String(d.mtp_reads):"—";
   $("attnName").textContent=d.ready?d.attention_backend||"—":"—";
-  $("kvName").textContent=d.ready?({16:"BF16",8:"INT8",4:"INT4"}[d.kv_bits]||"—"):"—";
+  $("kvName").textContent=d.ready?d.kv_format||"—":"—";
+  $("mtpKvName").textContent=d.ready?d.mtp_kv_format||"—":"—";
   $("mtpLabel").textContent=(depth?"MTP"+depth:"MTP")+" accepted";
   $("mtpCount").textContent=depth?d.accepted+" / "+d.drafted:"Off";
   $("perCheck").textContent=d.verify_passes?(d.target_tokens/d.verify_passes).toFixed(2):"—";

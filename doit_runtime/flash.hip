@@ -12,7 +12,47 @@ __device__ __forceinline__ float kv_value(const unsigned char *row,int channel){
     if constexpr(B==8) u=row[channel];
     else u=(row[channel>>1] >> ((channel&1)*4)) & 15u;
     float scale=as_bf(row+256*B/8,channel>>5);
-    return (int(u)-(1<<(B-1)))*scale;
+    if constexpr(B==4) return decode4[u]*scale;
+    unsigned mag=u&127u;
+    float value=mag<8u ? float(mag)*(1.f/512.f) : __uint_as_float((mag+960u)<<20);
+    return (u&128u ? -value : value)*scale;
+}
+
+template<int B> __device__ __forceinline__ unsigned encode_fp(float val){
+    unsigned sign=__float_as_uint(val)>>31;
+    float a=fabsf(val);
+    if constexpr(B==4){
+        unsigned u=(a>.25f)+(a>=.75f)+(a>1.25f)+(a>=1.75f)+(a>2.5f)+(a>=3.5f)+(a>5.f);
+        return (sign<<3)|u;
+    }
+    unsigned raw=__float_as_uint(fminf(a,448.f));
+    unsigned u=a<.015625f ? (unsigned)__float2int_rn(a*512.f)
+                           : ((raw+0x7ffffu+((raw>>20)&1u))>>20)-960u;
+    return (sign<<7)|u;
+}
+
+// One wave per 32-value group. Scale bytes follow the packed row payload.
+extern "C" __global__ void pack_fp_kv(
+    const unsigned short* k, const unsigned short* v, unsigned char* out,
+    int stride, int bits){
+    int row=blockIdx.x, which=blockIdx.y, lane=threadIdx.x%32, g=threadIdx.x/32;
+    const unsigned short* input=(which?v:k)+row*stride;
+    float value=__uint_as_float(unsigned(input[threadIdx.x])<<16);
+    float mx=fabsf(value);
+    #pragma unroll
+    for(int step=16;step;step>>=1) mx=fmaxf(mx,__shfl_xor(mx,step,32));
+    unsigned raw=__float_as_uint(fmaxf(mx/(bits==8 ? 448.f:6.f),1e-30f));
+    unsigned bf=(raw+0x7fffu+((raw>>16)&1u))>>16;
+    float a=value/__uint_as_float(bf<<16);
+    int payload=bits*32;
+    unsigned char* dst=out+(row*2+which)*(payload+16);
+    if(!lane) ((unsigned short*)(dst+payload))[g]=bf;
+    if(bits==8) dst[threadIdx.x]=encode_fp<8>(a);
+    else{
+        unsigned u=encode_fp<4>(a);
+        unsigned hi=__shfl_xor(u,1,32);
+        if(!(lane&1)) dst[threadIdx.x/2]=u|(hi<<4);
+    }
 }
 
 template<int B>

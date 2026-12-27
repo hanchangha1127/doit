@@ -14,7 +14,7 @@ from .prefix import PrefixCache
 from .prefill import group_plan
 from .context import CONTEXTS, attend, trim_attention
 from .kernels import Wave32
-from .kv import KV_BITS, row_bytes
+from .kv import KV_BITS, row_bytes, FORMATS
 
 BF = torch.bfloat16
 MAX_SEQ = max(CONTEXTS)
@@ -229,15 +229,19 @@ class Nano:
         if self.mtp is not None:
             contexts.append(self.mtp)
         for w in contexts:
-            w["_kv_bits"] = bits
+            w["_kv_bits"] = 16 if w is self.mtp else bits
+            w["_kv_pack"] = self.kernel.pack_kv if flash else None
             w["_flash"] = self.kernel.flash if flash else None
         self.attention_config = config
         self.stats.update(
             attention_backend="HIP FlashAttention" if flash else "PyTorch reference",
             kv_bits=bits,
+            kv_format=FORMATS[bits],
+            mtp_kv_format="BF16" if self.mtp is not None else "Off",
+            mtp_kv_bits=16 if self.mtp is not None else None,
             kv_row_bytes=row_bytes(bits),
             kv_layers=len(contexts),
-            kv_bytes_per_token=row_bytes(bits) * len(contexts),
+            kv_bytes_per_token=sum(row_bytes(w["_kv_bits"]) for w in contexts),
             prefix_bytes=0,
         )
 

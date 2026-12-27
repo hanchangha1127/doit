@@ -124,12 +124,15 @@ def attend(x, q, k, v, w, prev):
 
     bits = w.get("_kv_bits", 16)
     flash = w.get("_flash")
-    k, v = pack(k, bits), pack(v, bits)
+    if bits != 16 and w.get("_kv_pack") is not None:
+        k, v = w["_kv_pack"](k, v, bits)
+    else:
+        k, v = pack(k, bits), pack(v, bits)
     index = ln(proj(x, "wk"), "k_norm")
     if prev is None or isinstance(prev, tuple) and len(prev[0]) + len(x) <= TOP:
         if prev:
             k, v, index = (torch.cat((old, new)) for old, new in zip(prev, (k, v, index)))
-        else:
+        elif bits == 16:
             k, v = k.contiguous(), v.contiguous()
         if flash is not None:
             return flash(q, k, v, bits), (k, v, index)

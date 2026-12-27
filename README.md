@@ -63,7 +63,7 @@ The web chat displays streamed thinking in a collapsible section and adds a copy
 | Thinking | High · Low, High and Max from the model, plus a local Off preset |
 | Sampling | Temperature 1.0 · Top P 1.0 · Min P 0.005 |
 | Attention | Native HIP FlashAttention for text and MTP attention · selectable PyTorch reference |
-| KV cache | BF16 by default · INT8 and packed INT4 options |
+| KV cache | Main layers use BF16 by default with scaled FP8 (E4M3FN) and packed FP4 (E2M1) options. MTP stays BF16. |
 | Multi-token prediction | On, MTP3 with up to three target-verified draft candidates |
 | Vision | Off, loaded on demand |
 | Generation length | Remaining context, EOS or user stop. API callers can set a smaller limit |
