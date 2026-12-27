@@ -30,6 +30,8 @@ INCLUDE = (
     "web/*.js",
     "reports/nano-native.json",
     "reports/cache-replay.json",
+    "reports/cache-adaptive.json",
+    "reports/mtp3.json",
     "reports/pp-*.json",
 )
 

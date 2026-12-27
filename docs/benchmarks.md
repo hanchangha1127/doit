@@ -50,6 +50,12 @@ python replay_cache.py reports/routes.jsonl --output reports/replay-local.json
 
 `calibrate.py reports/routes.jsonl` replaces the local `doit_runtime/warm.json` histogram. This is optional. The normal server never writes an input trace.
 
+## MTP3 and adaptive residency
+
+The [held-out routing replay](../reports/cache-adaptive.json) used 21,130 synthetic routes to build a warm profile and evaluated 21,110 different routes. The new dispatcher checks the number of distinct experts in each bank for batches up to 120 routes. With an average of 261 records per bank, adaptive placement reduced simulated GPU record misses from 1,465 to 1,303. All 670 MTP choices in that evaluation were GPU hits. At 128 average slots it reduced misses by 2.67% under the recorded batching, but the one-tile simulation had slightly more misses. These are CPU simulations, not SSD counters. The public test suite supplies independent synthetic inputs. The benchmark report names the original fixed trace and digest. Raw local traces are not distributed.
+
+[Three-depth verification measurements](../reports/mtp3.json) contain three 80-token greedy requests per case, first MTP3, then MTP1, then MTP3 again on the same server. In the final counting run MTP3 used 20 target passes for 79 generated tokens after the first. MTP1 used 40. Generation rates for that pair were 18.55 and 9.61 tok/s. The repeated code test was 9.14 and 7.36 tok/s and the repeated prose test was 7.88 and 6.30 tok/s. The requests ran sequentially with different cache contents, while the drive was also verifying Flash. The code samples produced different output hashes at depths 1 and 3. Changing the verification batch can change floating-point results. These measurements do not establish bit-identical generation or a universal speedup.
+
 ## Verification limits
 
 - Four reconstructed safetensors files matched the pinned upstream digests. File correctness and inference parity are different tests.

@@ -38,6 +38,11 @@ METRICS = (
     "host_wait_s",
     "cache_slots",
     "ram_slots",
+    "mtp_resident",
+    "mtp_pinned",
+    "mtp_hits",
+    "mtp_routes",
+    "mtp_reads",
     "mtp_depth",
     "mtp_active_depth",
 )

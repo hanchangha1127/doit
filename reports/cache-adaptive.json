@@ -1,0 +1,883 @@
+{
+  "summary": [
+    {
+      "avg_slots": 128,
+      "historical_adaptive_grouped": 116,
+      "per_bank_adaptive_grouped": 0,
+      "historical_adaptive_misses": 3607,
+      "per_bank_adaptive_misses": 3132,
+      "saved_vs_historical": 475,
+      "per_bank_slow_misses": 3218,
+      "reduction_vs_slow_pct": 2.67,
+      "per_bank_slow_mtp_hit_pct": 61.94,
+      "per_bank_adaptive_mtp_hit_pct": 100.0
+    },
+    {
+      "avg_slots": 192,
+      "historical_adaptive_grouped": 0,
+      "per_bank_adaptive_grouped": 0,
+      "historical_adaptive_misses": 1862,
+      "per_bank_adaptive_misses": 1862,
+      "saved_vs_historical": 0,
+      "per_bank_slow_misses": 2031,
+      "reduction_vs_slow_pct": 8.32,
+      "per_bank_slow_mtp_hit_pct": 79.85,
+      "per_bank_adaptive_mtp_hit_pct": 100.0
+    },
+    {
+      "avg_slots": 261,
+      "historical_adaptive_grouped": 0,
+      "per_bank_adaptive_grouped": 0,
+      "historical_adaptive_misses": 1303,
+      "per_bank_adaptive_misses": 1303,
+      "saved_vs_historical": 0,
+      "per_bank_slow_misses": 1465,
+      "reduction_vs_slow_pct": 11.06,
+      "per_bank_slow_mtp_hit_pct": 87.46,
+      "per_bank_adaptive_mtp_hit_pct": 100.0
+    }
+  ],
+  "trace": "reports/lru.jsonl",
+  "sha256_lf": "05f4c5996eb78dd9bcb3b7771ccdcbd7a733a92231058c52ef0b1341a7111cfa",
+  "calibration_prompts": [
+    "math",
+    "korean"
+  ],
+  "calibration_routes": 21130,
+  "evaluation_prompts": [
+    "code",
+    "image"
+  ],
+  "evaluation_routes": 21110,
+  "excluded": {
+    "repeat": "Identical ordered route batches to korean."
+  },
+  "simulation": {
+    "scope": "CPU replay of recorded synthetic routes. No model, GPU, host cache, pressure, prefix reuse, SSD traffic, timings or MTP acceptance measured.",
+    "start": "Fresh frequency-ranked preload from calibration only per run. Carry cache state from code to image. Exclude preload from miss counts.",
+    "budget": "Fixed GPU expert bytes at the automatic allocator's average capacity. Explicit --slots in the server disables adaptive allocation.",
+    "main_banks": 28,
+    "mtp_banks": 1,
+    "bytes_per_slot": 3342336,
+    "slow": "Uniform banks with slow replacement.",
+    "adaptive": "Adaptive banks with MTP first and adaptive replacement.",
+    "slow_on_adaptive_banks": "Control using identical MTP pinning and main sizes to adaptive, with slow replacement.",
+    "recorded": "Original schedule calls, including prefill. Reserve each batch as recorded. Full banks are direct hits.",
+    "historical_dispatch": "Historical current_dispatch rule. Stream batches above min(12, smallest bank // 10) tokens on the original batch boundaries.",
+    "pinned_stage_routes": 120,
+    "per_bank_distinct": "Planned rule on original batches. Reserve when flat routes fit the pinned stage and distinct experts fit this bank. Otherwise stream without insertion. Adaptive observes streamed batches on partial banks.",
+    "one_tile": "Sensitivity check with per_bank_distinct after combining each prompt's main prefill and initial MTP chunks separately per bank. Keep later decode calls intact.",
+    "gpu_misses": "Sum of distinct nonresident records per batch, including MTP. Multiple routes for the same missing expert need one record.",
+    "savings": "Positive means fewer record misses. Allocation includes pinning and changes to the dispatch threshold. Replacement keeps bank sizes fixed.",
+    "hit_pct": "Fraction of routes resident at batch entry, pooled over all batches. MTP uses only layer -1. Percentages are on a 0 to 100 scale."
+  },
+  "layout_checks": {
+    "averages": [
+      20,
+      24,
+      40,
+      41,
+      56,
+      57,
+      128,
+      192,
+      261,
+      512
+    ],
+    "mtp": [
+      false,
+      true
+    ],
+    "allocation": [
+      "uniform",
+      "adaptive"
+    ],
+    "checks": "Bank membership, exact total, integer bounds, main floor and MTP priority.",
+    "passed": true
+  },
+  "comparisons": [
+    {
+      "avg_slots": 128,
+      "total_slots": 3712,
+      "expert_bytes": 12406751232,
+      "slow_mtp_slots": 128,
+      "adaptive_mtp_slots": 512,
+      "adaptive_main_min": 98,
+      "adaptive_main_max": 151,
+      "recorded": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16702,
+          "gpu_misses": 3218,
+          "main_prefill_gpu_misses": 2345,
+          "mtp_routes": 670,
+          "mtp_hits": 415,
+          "mtp_gpu_misses": 231,
+          "main_decode_gpu_misses": 642,
+          "gpu_missed_routes": 4408,
+          "gpu_hit_pct": 79.12,
+          "mtp_hit_pct": 61.94,
+          "gpu_misses_by_prompt": {
+            "code": 1907,
+            "image": 1311
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16705,
+          "gpu_misses": 3132,
+          "main_prefill_gpu_misses": 2426,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 706,
+          "gpu_missed_routes": 4405,
+          "gpu_hit_pct": 79.13,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1866,
+            "image": 1266
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16736,
+          "gpu_misses": 3124,
+          "main_prefill_gpu_misses": 2422,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 702,
+          "gpu_missed_routes": 4374,
+          "gpu_hit_pct": 79.28,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1864,
+            "image": 1260
+          }
+        },
+        "gpu_misses_saved": 86,
+        "gpu_miss_reduction_pct": 2.67,
+        "saved_by_allocation": 94,
+        "saved_by_replacement": -8
+      },
+      "historical_dispatch": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16702,
+          "gpu_misses": 3218,
+          "main_prefill_gpu_misses": 2345,
+          "mtp_routes": 670,
+          "mtp_hits": 415,
+          "mtp_gpu_misses": 231,
+          "main_decode_gpu_misses": 642,
+          "gpu_missed_routes": 4408,
+          "gpu_hit_pct": 79.12,
+          "mtp_hit_pct": 61.94,
+          "gpu_misses_by_prompt": {
+            "code": 1907,
+            "image": 1311
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 116,
+          "routes": 21110,
+          "gpu_hits": 16100,
+          "gpu_misses": 3607,
+          "main_prefill_gpu_misses": 2881,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 726,
+          "gpu_missed_routes": 5010,
+          "gpu_hit_pct": 76.27,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1923,
+            "image": 1684
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 116,
+          "routes": 21110,
+          "gpu_hits": 16253,
+          "gpu_misses": 3449,
+          "main_prefill_gpu_misses": 2708,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 741,
+          "gpu_missed_routes": 4857,
+          "gpu_hit_pct": 76.99,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1940,
+            "image": 1509
+          }
+        },
+        "gpu_misses_saved": -389,
+        "gpu_miss_reduction_pct": -12.09,
+        "saved_by_allocation": -231,
+        "saved_by_replacement": -158
+      },
+      "per_bank_distinct": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16702,
+          "gpu_misses": 3218,
+          "main_prefill_gpu_misses": 2345,
+          "mtp_routes": 670,
+          "mtp_hits": 415,
+          "mtp_gpu_misses": 231,
+          "main_decode_gpu_misses": 642,
+          "gpu_missed_routes": 4408,
+          "gpu_hit_pct": 79.12,
+          "mtp_hit_pct": 61.94,
+          "gpu_misses_by_prompt": {
+            "code": 1907,
+            "image": 1311
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16705,
+          "gpu_misses": 3132,
+          "main_prefill_gpu_misses": 2426,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 706,
+          "gpu_missed_routes": 4405,
+          "gpu_hit_pct": 79.13,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1866,
+            "image": 1266
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 16736,
+          "gpu_misses": 3124,
+          "main_prefill_gpu_misses": 2422,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 702,
+          "gpu_missed_routes": 4374,
+          "gpu_hit_pct": 79.28,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1864,
+            "image": 1260
+          }
+        },
+        "gpu_misses_saved": 86,
+        "gpu_miss_reduction_pct": 2.67,
+        "saved_by_allocation": 94,
+        "saved_by_replacement": -8
+      },
+      "one_tile": {
+        "slow": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 16202,
+          "gpu_misses": 3217,
+          "main_prefill_gpu_misses": 2156,
+          "mtp_routes": 670,
+          "mtp_hits": 421,
+          "mtp_gpu_misses": 195,
+          "main_decode_gpu_misses": 866,
+          "gpu_missed_routes": 4908,
+          "gpu_hit_pct": 76.75,
+          "mtp_hit_pct": 62.84,
+          "gpu_misses_by_prompt": {
+            "code": 1897,
+            "image": 1320
+          }
+        },
+        "adaptive": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 16005,
+          "gpu_misses": 3281,
+          "main_prefill_gpu_misses": 2378,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 903,
+          "gpu_missed_routes": 5105,
+          "gpu_hit_pct": 75.82,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1836,
+            "image": 1445
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 16104,
+          "gpu_misses": 3194,
+          "main_prefill_gpu_misses": 2284,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 910,
+          "gpu_missed_routes": 5006,
+          "gpu_hit_pct": 76.29,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1846,
+            "image": 1348
+          }
+        },
+        "gpu_misses_saved": -64,
+        "gpu_miss_reduction_pct": -1.99,
+        "saved_by_allocation": 23,
+        "saved_by_replacement": -87
+      }
+    },
+    {
+      "avg_slots": 192,
+      "total_slots": 5568,
+      "expert_bytes": 18610126848,
+      "slow_mtp_slots": 192,
+      "adaptive_mtp_slots": 512,
+      "adaptive_main_min": 151,
+      "adaptive_main_max": 244,
+      "recorded": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18259,
+          "gpu_misses": 2031,
+          "main_prefill_gpu_misses": 1448,
+          "mtp_routes": 670,
+          "mtp_hits": 535,
+          "mtp_gpu_misses": 118,
+          "main_decode_gpu_misses": 465,
+          "gpu_missed_routes": 2851,
+          "gpu_hit_pct": 86.49,
+          "mtp_hit_pct": 79.85,
+          "gpu_misses_by_prompt": {
+            "code": 1280,
+            "image": 751
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18413,
+          "gpu_misses": 1862,
+          "main_prefill_gpu_misses": 1416,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 446,
+          "gpu_missed_routes": 2697,
+          "gpu_hit_pct": 87.22,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1152,
+            "image": 710
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18410,
+          "gpu_misses": 1867,
+          "main_prefill_gpu_misses": 1413,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 454,
+          "gpu_missed_routes": 2700,
+          "gpu_hit_pct": 87.21,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1159,
+            "image": 708
+          }
+        },
+        "gpu_misses_saved": 169,
+        "gpu_miss_reduction_pct": 8.32,
+        "saved_by_allocation": 164,
+        "saved_by_replacement": 5
+      },
+      "historical_dispatch": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18259,
+          "gpu_misses": 2031,
+          "main_prefill_gpu_misses": 1448,
+          "mtp_routes": 670,
+          "mtp_hits": 535,
+          "mtp_gpu_misses": 118,
+          "main_decode_gpu_misses": 465,
+          "gpu_missed_routes": 2851,
+          "gpu_hit_pct": 86.49,
+          "mtp_hit_pct": 79.85,
+          "gpu_misses_by_prompt": {
+            "code": 1280,
+            "image": 751
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18413,
+          "gpu_misses": 1862,
+          "main_prefill_gpu_misses": 1416,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 446,
+          "gpu_missed_routes": 2697,
+          "gpu_hit_pct": 87.22,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1152,
+            "image": 710
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18410,
+          "gpu_misses": 1867,
+          "main_prefill_gpu_misses": 1413,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 454,
+          "gpu_missed_routes": 2700,
+          "gpu_hit_pct": 87.21,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1159,
+            "image": 708
+          }
+        },
+        "gpu_misses_saved": 169,
+        "gpu_miss_reduction_pct": 8.32,
+        "saved_by_allocation": 164,
+        "saved_by_replacement": 5
+      },
+      "per_bank_distinct": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18259,
+          "gpu_misses": 2031,
+          "main_prefill_gpu_misses": 1448,
+          "mtp_routes": 670,
+          "mtp_hits": 535,
+          "mtp_gpu_misses": 118,
+          "main_decode_gpu_misses": 465,
+          "gpu_missed_routes": 2851,
+          "gpu_hit_pct": 86.49,
+          "mtp_hit_pct": 79.85,
+          "gpu_misses_by_prompt": {
+            "code": 1280,
+            "image": 751
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18413,
+          "gpu_misses": 1862,
+          "main_prefill_gpu_misses": 1416,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 446,
+          "gpu_missed_routes": 2697,
+          "gpu_hit_pct": 87.22,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1152,
+            "image": 710
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 18410,
+          "gpu_misses": 1867,
+          "main_prefill_gpu_misses": 1413,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 454,
+          "gpu_missed_routes": 2700,
+          "gpu_hit_pct": 87.21,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1159,
+            "image": 708
+          }
+        },
+        "gpu_misses_saved": 169,
+        "gpu_miss_reduction_pct": 8.32,
+        "saved_by_allocation": 164,
+        "saved_by_replacement": 5
+      },
+      "one_tile": {
+        "slow": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 17656,
+          "gpu_misses": 2217,
+          "main_prefill_gpu_misses": 1443,
+          "mtp_routes": 670,
+          "mtp_hits": 525,
+          "mtp_gpu_misses": 114,
+          "main_decode_gpu_misses": 660,
+          "gpu_missed_routes": 3454,
+          "gpu_hit_pct": 83.64,
+          "mtp_hit_pct": 78.36,
+          "gpu_misses_by_prompt": {
+            "code": 1362,
+            "image": 855
+          }
+        },
+        "adaptive": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 17780,
+          "gpu_misses": 2061,
+          "main_prefill_gpu_misses": 1399,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 662,
+          "gpu_missed_routes": 3330,
+          "gpu_hit_pct": 84.23,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1280,
+            "image": 781
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 17770,
+          "gpu_misses": 2066,
+          "main_prefill_gpu_misses": 1403,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 663,
+          "gpu_missed_routes": 3340,
+          "gpu_hit_pct": 84.18,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 1281,
+            "image": 785
+          }
+        },
+        "gpu_misses_saved": 156,
+        "gpu_miss_reduction_pct": 7.04,
+        "saved_by_allocation": 151,
+        "saved_by_replacement": 5
+      }
+    },
+    {
+      "avg_slots": 261,
+      "total_slots": 7569,
+      "expert_bytes": 25298141184,
+      "slow_mtp_slots": 261,
+      "adaptive_mtp_slots": 512,
+      "adaptive_main_min": 209,
+      "adaptive_main_max": 346,
+      "recorded": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19046,
+          "gpu_misses": 1465,
+          "main_prefill_gpu_misses": 1052,
+          "mtp_routes": 670,
+          "mtp_hits": 586,
+          "mtp_gpu_misses": 74,
+          "main_decode_gpu_misses": 339,
+          "gpu_missed_routes": 2064,
+          "gpu_hit_pct": 90.22,
+          "mtp_hit_pct": 87.46,
+          "gpu_misses_by_prompt": {
+            "code": 928,
+            "image": 537
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "gpu_misses_saved": 162,
+        "gpu_miss_reduction_pct": 11.06,
+        "saved_by_allocation": 162,
+        "saved_by_replacement": 0
+      },
+      "historical_dispatch": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19046,
+          "gpu_misses": 1465,
+          "main_prefill_gpu_misses": 1052,
+          "mtp_routes": 670,
+          "mtp_hits": 586,
+          "mtp_gpu_misses": 74,
+          "main_decode_gpu_misses": 339,
+          "gpu_missed_routes": 2064,
+          "gpu_hit_pct": 90.22,
+          "mtp_hit_pct": 87.46,
+          "gpu_misses_by_prompt": {
+            "code": 928,
+            "image": 537
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "gpu_misses_saved": 162,
+        "gpu_miss_reduction_pct": 11.06,
+        "saved_by_allocation": 162,
+        "saved_by_replacement": 0
+      },
+      "per_bank_distinct": {
+        "slow": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19046,
+          "gpu_misses": 1465,
+          "main_prefill_gpu_misses": 1052,
+          "mtp_routes": 670,
+          "mtp_hits": 586,
+          "mtp_gpu_misses": 74,
+          "main_decode_gpu_misses": 339,
+          "gpu_missed_routes": 2064,
+          "gpu_hit_pct": 90.22,
+          "mtp_hit_pct": 87.46,
+          "gpu_misses_by_prompt": {
+            "code": 928,
+            "image": 537
+          }
+        },
+        "adaptive": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 317,
+          "grouped_batches": 0,
+          "routes": 21110,
+          "gpu_hits": 19198,
+          "gpu_misses": 1303,
+          "main_prefill_gpu_misses": 1005,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 298,
+          "gpu_missed_routes": 1912,
+          "gpu_hit_pct": 90.94,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 828,
+            "image": 475
+          }
+        },
+        "gpu_misses_saved": 162,
+        "gpu_miss_reduction_pct": 11.06,
+        "saved_by_allocation": 162,
+        "saved_by_replacement": 0
+      },
+      "one_tile": {
+        "slow": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 18569,
+          "gpu_misses": 1641,
+          "main_prefill_gpu_misses": 1067,
+          "mtp_routes": 670,
+          "mtp_hits": 579,
+          "mtp_gpu_misses": 77,
+          "main_decode_gpu_misses": 497,
+          "gpu_missed_routes": 2541,
+          "gpu_hit_pct": 87.96,
+          "mtp_hit_pct": 86.42,
+          "gpu_misses_by_prompt": {
+            "code": 1022,
+            "image": 619
+          }
+        },
+        "adaptive": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 18668,
+          "gpu_misses": 1517,
+          "main_prefill_gpu_misses": 1031,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 486,
+          "gpu_missed_routes": 2442,
+          "gpu_hit_pct": 88.43,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 939,
+            "image": 578
+          }
+        },
+        "slow_on_adaptive_banks": {
+          "batches": 201,
+          "grouped_batches": 58,
+          "routes": 21110,
+          "gpu_hits": 18666,
+          "gpu_misses": 1518,
+          "main_prefill_gpu_misses": 1031,
+          "mtp_routes": 670,
+          "mtp_hits": 670,
+          "mtp_gpu_misses": 0,
+          "main_decode_gpu_misses": 487,
+          "gpu_missed_routes": 2444,
+          "gpu_hit_pct": 88.42,
+          "mtp_hit_pct": 100.0,
+          "gpu_misses_by_prompt": {
+            "code": 940,
+            "image": 578
+          }
+        },
+        "gpu_misses_saved": 124,
+        "gpu_miss_reduction_pct": 7.56,
+        "saved_by_allocation": 123,
+        "saved_by_replacement": 1
+      }
+    }
+  ]
+}
