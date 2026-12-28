@@ -19,6 +19,7 @@ The last column includes all three files in decimal GB. Smaller indices discard 
 | --- | --- | --- | --- |
 | [Q3](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3) | [Files](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3/tree/main) | [SHA-256](../reports/nano-q3.json) | `doit-nano-q3` |
 | [Q2](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q2) | [Files](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q2/tree/main) | [SHA-256](../reports/nano-q2.json) | `doit-nano-q2` |
+| [Q1](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q1) | [Files](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q1/tree/main) | [SHA-256](../reports/nano-q1.json) | `doit-nano-q1` |
 
 Download one set from the project root with the Hugging Face CLI. For Q3, run
 

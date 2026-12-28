@@ -20,7 +20,7 @@ doit runs each preview from three `.dt` files. The engine preloads frequent expe
 ## Model downloads
 
 - **[Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main)** · all three verified files, 63.33 GB. [Checksums](reports/nano-native.json).
-- **Nano routed FFNs** · [Q3](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3) · [Q2](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q2) · [Sizes, checksums and quality checks](docs/quant.md). Original MXFP4 MTP, Core and Vision.
+- **Nano routed FFNs** · [Q3](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3) · [Q2](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q2) · [Q1](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q1) · [Sizes, checksums and quality checks](docs/quant.md). Original MXFP4 MTP, Core and Vision.
 - **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · [Conversion and restore instructions](docs/flash.md) · [77,432 verified tensors](reports/flash-native.json). Experimental Flash text inference is available. Read the [memory and speed notes](docs/flash.md) before switching.
 - The original Nano weights can also be downloaded and converted locally with the commands below.
 
