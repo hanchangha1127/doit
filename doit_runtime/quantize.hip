@@ -7,7 +7,31 @@ extern "C" __global__ void quantize(const unsigned char *raw, unsigned char *dst
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int h = blockIdx.y;
     raw += (long long)h * (N / 2 + S);
-    dst += (long long)h * (C + P + S);
+    dst += (long long)h * (C + P + S + (B==1 ? S : 0));
+#if DT_BITS == 1
+    // Preserve individual signs. Fit a shared 5-bit magnitude vector per four
+    // values, with the extra selector bit packed into a separate bit plane.
+    const unsigned short *src = (const unsigned short*)raw;
+    unsigned lo=0, high=0;
+    #pragma unroll
+    for (int j=0; j<8; ++j) {
+        unsigned x=src[i*8+j];
+        unsigned id=nearest[x];
+        lo |= (id&15) << (j*4);
+        high |= (id>>4) << j;
+    }
+    unsigned signs=0;
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+        unsigned word=((const unsigned*)raw)[4*i+j];
+        #pragma unroll
+        for (int t=0;t<8;t++) signs |= ((word>>(4*t+3))&1) << (8*j+t);
+    }
+    ((unsigned*)dst)[i]=signs;
+    ((unsigned*)(dst+C))[i]=lo;
+    dst[C+P+i]=high;
+    dst[C+P+S+i]=raw[N/2+i];
+#else
     if (i < S) dst[C+P+i] = raw[N/2+i];
     unsigned selectors = 0;
     unsigned int output[3] = {};
@@ -36,10 +60,10 @@ extern "C" __global__ void quantize(const unsigned char *raw, unsigned char *dst
         }
     }
     dst[C+i] = selectors;
-    if constexpr (B==1) dst[i] = output[0];
-    else {
+    {
         #pragma unroll
         for(int j=0;j<G*2*B/32;++j)
             ((unsigned*)dst)[i*(G*2*B/32)+j]=output[j];
     }
+#endif
 }

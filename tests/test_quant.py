@@ -23,7 +23,7 @@ from server import DEFAULT_FOLDER
 
 class QuantizedExperts(unittest.TestCase):
     def test_offsets_and_mixed_header(self):
-        for bits, size in ((1, 1769472), (2, 2162688), (3, 2752512)):
+        for bits, size in ((1, 1966080), (2, 2162688), (3, 2752512)):
             self.assertEqual(record_bytes(bits), size)
             self.assertEqual(size % 65536, 0)
             self.assertEqual(expert_offset(MAIN_SLOTS, bits), DATA + MAIN_SLOTS * size)
@@ -31,7 +31,9 @@ class QuantizedExperts(unittest.TestCase):
             meta = expert_meta(bits)
             self.assertEqual(sum(c["nbytes"] for c in meta["components"]), size)
             self.assertEqual(meta["mtp_components"], expert_meta()["components"])
-            self.assertTrue(all(len(row) == 1 << bits for row in meta["palettes"]))
+            self.assertTrue(
+                all(len(row) == (4 if bits == 1 else 1 << bits) for row in meta["palettes"])
+            )
             table = b"".join(descriptor(i, bytes(32), bits) for i in range(SLOTS))
             self.assertEqual(RECORD.unpack_from(table, MAIN_SLOTS * 64)[5], MXFP4_NATIVE)
             self.assertEqual(RECORD.unpack_from(table, (MAIN_SLOTS - 1) * 64)[5], 10 + bits)

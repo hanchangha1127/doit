@@ -8,7 +8,7 @@ The three profiles target the 14,336 routed FFNs in the Nano decoder. They start
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Q3 | 3 | 16 | 3.50 | 2,752,512 | 54.88 |
 | Q2 | 2 | 8 | 2.75 | 2,162,688 | 46.42 |
-| Q1 | 1 | 4 | 2.25 | 1,769,472 | 40.79 |
+| Q1 | 1 | 4 | 2.50 | 1,966,080 | 43.60 |
 | Native | 4 | — | 4.25 | 3,342,336 | 63.33 |
 
 The last column includes all three files in decimal GB. Smaller indices discard more information. For quality-sensitive work compare answers on your prompts with Native. The smoke checks below exercise plumbing and short responses. They do not measure perplexity, long-context behavior or general reasoning quality.
@@ -36,7 +36,7 @@ Each KV field accepts 16 (BF16), 8 (FP8 E4M3FN) or 4 (FP4 E2M1). The packed form
 
 ## Build from Native
 
-The encoder requires the ROCm runtime. For all three sets allow another 143 GB of free space plus temporary headroom. The default destination is the parent of the source checkout. Each run refuses to overwrite an existing directory. Example for one profile with the default Native installation:
+The encoder requires the ROCm runtime. For all three sets allow another 145 GB of free space plus temporary headroom. The default destination is the parent of the source checkout. Each run refuses to overwrite an existing directory. Example for one profile with the default Native installation:
 
 ```bash
 python quantize_nano.py --bits 3
@@ -53,8 +53,8 @@ The [native](format.md) format stays unchanged. The Q expert file uses its own p
 
 Each main record stores W1 (4,096 × 768) followed by W2 (768 × 4,096). Each projection stores three contiguous byte streams in row-major order.
 
-1. Weight indices packed low bits first, crossing byte boundaries for Q3.
-2. Four-bit palette selectors, low nibble first. Each selector chooses one of 16 palettes for a group of 16, 8 or 4 consecutive weights.
+1. Weight indices packed low bits first, crossing byte boundaries for Q3. Q1 stores the sign of each weight here.
+2. Q3 and Q2 use four-bit selectors, low nibble first, to choose one of 16 palettes per 16 or 8 weights respectively. Q1 uses a five-bit selector per four weights to choose one of 32 four-element magnitude vectors. Q1 stores the low nibbles first, then a bit plane containing the high bits in little-endian order.
 3. Original E8M0 scales, one per 32 weights.
 
-The FP32 palettes live in the JSON directory. The loader checks them against [the fixed table](../doit_dt/nano_books.json). The offline [palette trainer](../train_codebooks.py) uses a deterministic sample from both projections across all routed layers and fits mirrored palettes. The encoder minimizes the sum of squared errors for each group over those palettes. The HIP kernel reconstructs each lane's eight weights in registers and applies the scale during the dot product. GPU banks, host records and SSD transfers keep the packed representation. The MTP bank uses the native kernel.
+The FP32 palettes live in the JSON directory. The loader checks them against [the fixed table](../doit_dt/nano_books.json). The offline [palette trainer](../train_codebooks.py) uses a deterministic sample from both projections across all routed layers and fits mirrored palettes for Q3 and Q2. For Q1 it clusters four adjacent absolute values and preserves each sign. The encoder minimizes the sum of squared errors for each group over those palettes. The HIP kernel reconstructs each lane's eight weights in registers and applies the scale during the dot product. GPU banks, host records and SSD transfers keep the packed representation. The MTP bank uses the native kernel.

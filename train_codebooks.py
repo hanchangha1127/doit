@@ -28,7 +28,42 @@ def samples(folder):
     return np.stack([buf & 15, buf >> 4], axis=1).flatten()
 
 
+def magnitude_book(codes):
+    # One sign per value, one shared 5-bit magnitude-vector index per four.
+    rows = (codes.reshape(-1, 4) & 7).astype(np.int32)
+    key = rows @ np.array([1, 8, 64, 512])
+    count = np.bincount(key, minlength=4096)
+    data = MX[(np.arange(4096)[:, None] >> np.array([0, 3, 6, 9])) & 7].astype(float)
+    best = np.inf
+    rng = np.random.default_rng(1701)
+    for _ in range(8):
+        loss = np.ones(len(data))
+        centers = []
+        for j in range(32):
+            p = loss * count
+            c = data[rng.choice(len(data), p=p / p.sum())]
+            centers.append(c)
+            err = ((data - c) ** 2).sum(1)
+            loss = np.minimum(loss, err) if j else err
+        centers = np.array(centers)
+        for _ in range(45):
+            dist = (centers**2).sum(1) - 2 * data @ centers.T
+            ids = dist.argmin(1)
+            pop = np.bincount(ids, count, minlength=32)
+            centers = np.array(
+                [np.bincount(ids, col * count, minlength=32) for col in data.T]
+            ).T / np.maximum(pop[:, None], 1)
+        ratio = (count @ ((data - centers[ids]) ** 2).sum(1)) / (count @ (data**2).sum(1))
+        if ratio < best:
+            best = ratio
+            book = centers / np.sqrt(1 - ratio)
+    print(f"Q1 vector magnitude relative squared error {best:.5f}", flush=True)
+    return np.round(book, 6).tolist()
+
+
 def train(codes, bits):
+    if bits == 1:
+        return magnitude_book(codes)
     # Minimize the squared reconstruction loss of each block, tying mirror palettes.
     width = 2 << bits
     groups = codes.reshape(-1, width)
