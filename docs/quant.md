@@ -13,6 +13,18 @@ The three profiles target the 14,336 routed FFNs in the Nano decoder. They start
 
 The last column includes all three files in decimal GB. Smaller indices discard more information. For quality-sensitive work compare answers on your prompts with Native. The smoke checks below exercise short responses.
 
+## Download profiles
+
+| Model | Download | Checksums | API ID |
+| --- | --- | --- | --- |
+| [Q3](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3) | [Files](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3/tree/main) | [SHA-256](../reports/nano-q3.json) | `doit-nano-q3` |
+
+Download one set from the project root with the Hugging Face CLI. For Q3, run
+
+```bash
+hf download HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3 --local-dir ../NemoChonk-Nano-95B-A7B-Preview-DT-Q3
+```
+
 ## Local checks
 
 On a Windows Radeon 8060S each profile passed the same four short greedy chat tests with MTP3. They covered a Korean city name, addition, an English city name and a Python function. The draft cache was switched through 16, 8, 4 and back to 16 bits. The Q1 design was revised after two earlier attempts failed these prompts, so treat this as a regression test.
