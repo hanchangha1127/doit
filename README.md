@@ -49,7 +49,7 @@ Open [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monit
 
 ## Model switching
 
-The application discovers complete, validated DT profiles in sibling folders. Select **Nano** or **Flash** from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
+The application discovers complete, validated DT profiles in sibling folders. Select **Nano**, an installed **Nano Q** profile or **Flash** from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. For quantized Nano, pass `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1`. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
 
 ## Local API
 

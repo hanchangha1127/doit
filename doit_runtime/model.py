@@ -1,4 +1,4 @@
-"""Single-session Mistral 5 decoder. BF16 projections, FP32 state, native packed MXFP4."""
+"""Single-session Mistral 5 decoder. BF16 projections, FP32 state, packed experts."""
 
 import json
 import math

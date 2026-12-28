@@ -1,4 +1,4 @@
-"""Bounded, per-layer MXFP4 cache and pinned read-ahead buffers."""
+"""Bounded, per-layer packed expert cache and pinned read-ahead buffers."""
 
 from .policy import Residency
 from .budget import allocate, DRAFT, MAIN

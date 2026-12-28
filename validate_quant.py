@@ -20,7 +20,8 @@ def unpack(native, compressed, bits, check_optimal=True):
         ids = np.stack((p & 15, p >> 4), axis=1).ravel()
         idx = np.unpackbits(row[:c], bitorder="little").reshape(-1, bits) @ (1 << np.arange(bits))
         if bits == 1:
-            ids += np.unpackbits(row[-N // 16 : -N // 32], bitorder="little") * 16
+            ids += np.unpackbits(row[N // 4 : N // 4 + N // 32], bitorder="little") * 16
+            ids += np.repeat(np.unpackbits(row[N // 4 + N // 32 : -N // 32], bitorder="little"), 2) * 32
             v = book[ids] * np.where(idx.reshape(-1, g), np.float32(-1), np.float32(1))
         else:
             v = book[ids[:, None], idx.reshape(-1, g)]
@@ -30,10 +31,19 @@ def unpack(native, compressed, bits, check_optimal=True):
                 a = raw[start * g // 2 : (start + 256) * g // 2]
                 x = MX[np.stack((a & 15, a >> 4), axis=1)].reshape(-1, g)
                 if bits == 1:
-                    best = ((np.abs(x[:, None, :]) - book) ** 2).sum(-1).min(1)
+                    best = (
+                        ((np.abs(x[:, None, :]) - book) ** 2)
+                        .sum(-1)
+                        .reshape(-1, 2, 2, 32)
+                        .min(3)
+                        .sum(1)
+                        .min(1)
+                    )
                 else:
                     best = ((x[:, None, :, None] - book[None, :, None, :]) ** 2).min(-1).sum(-1).min(-1)
                 actual = ((x - v[start : start + 256]) ** 2).sum(-1)
+                if bits == 1:
+                    actual = actual.reshape(-1, 2).sum(1)
                 np.testing.assert_allclose(actual, best, atol=0.00002, rtol=1e-5)
         scales = np.exp2(row[-N // 32 :].astype(np.float32) - 127)
         yield torch.from_numpy((v.reshape(-1, 32) * scales[:, None]).reshape(shape))

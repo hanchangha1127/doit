@@ -23,14 +23,15 @@ from server import DEFAULT_FOLDER
 
 class QuantizedExperts(unittest.TestCase):
     def test_offsets_and_mixed_header(self):
-        for bits, size in ((1, 1966080), (2, 2162688), (3, 2752512)):
+        for bits, size in ((1, 2064384), (2, 2162688), (3, 2752512)):
             self.assertEqual(record_bytes(bits), size)
-            self.assertEqual(size % 65536, 0)
+            self.assertEqual(size % (32768 if bits == 1 else 65536), 0)
             self.assertEqual(expert_offset(MAIN_SLOTS, bits), DATA + MAIN_SLOTS * size)
             self.assertEqual(expert_offset(MAIN_SLOTS + 1, bits), DATA + MAIN_SLOTS * size + STRIDE)
             meta = expert_meta(bits)
             self.assertEqual(sum(c["nbytes"] for c in meta["components"]), size)
             self.assertEqual(meta["mtp_components"], expert_meta()["components"])
+            self.assertEqual(len(meta["palettes"]), 64 if bits == 1 else 16)
             self.assertTrue(
                 all(len(row) == (4 if bits == 1 else 1 << bits) for row in meta["palettes"])
             )

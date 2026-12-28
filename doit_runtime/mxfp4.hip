@@ -13,7 +13,7 @@ __device__ __constant__ float decode4[16] = {
 #if DT_BITS
 constexpr int N = DT_HIDDEN * DT_LATENT;
 constexpr int C = N * DT_BITS / 8, G = 2 << DT_BITS;
-constexpr int Q_HALF = C + N / (2*G) + N / 32 + (DT_BITS==1 ? N/32 : 0);
+constexpr int Q_HALF = C + N / (2*G) + N / 32 + (DT_BITS==1 ? 3*N/64 : 0);
 #else
 constexpr int Q_HALF = DT_HALF;
 #endif
@@ -30,6 +30,7 @@ __device__ __forceinline__ void load8(const unsigned char *rec, int unit, float 
     int id = (rec[C+group/2] >> (4*(group%2))) & 15;
 #if DT_BITS == 1
     id |= ((rec[C+N/8+group/8] >> (group%8)) & 1) << 4;
+    id |= ((rec[C+N/8+N/32+unit/8] >> (unit%8)) & 1) << 5;
     float mag = dt_book[4*id+(t%4)];
     w[t] = codes & 1 ? -mag : mag;
 #else

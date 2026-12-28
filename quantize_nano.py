@@ -42,13 +42,14 @@ class Encoder:
         self.fn = P()
         check(self.hip.hipModuleGetFunction(c.byref(self.fn), self.module, b"quantize"), "quantize")
         if bits == 1:
-            # 4 native magnitude codes fit in 12 bits. Include all sign patterns
-            # in this 64 KiB lookup so encoding needs no distance search on GPU.
+            # Look up the nearest vector in each half for all four-weight input patterns.
             raw = torch.arange(65536)[:, None]
             data = torch.from_numpy(MX)[(raw >> (4 * torch.arange(4))) & 7]
             book = torch.tensor(palettes(bits))
-            self.nearest = ((data[:, None, :] - book) ** 2).sum(-1).argmin(1).byte().cuda()
-            self.loss = torch.zeros(1, device="cuda")
+            costs = ((data[:, None, :] - book) ** 2).sum(-1).view(-1, 2, 32)
+            loss, nearest = costs.min(2)
+            self.nearest = nearest.byte().contiguous().cuda()
+            self.loss = loss.contiguous().cuda()
             return
         costs = (torch.tensor(palettes(bits))[:, :, None] - torch.from_numpy(MX)) ** 2
         self.loss, self.nearest = costs.min(1)
@@ -71,7 +72,7 @@ class Encoder:
         check(
             self.hip.hipModuleLaunchKernel(
                 self.fn,
-                4096 * 768 // (32 if self.bits == 1 else 4 << self.bits) // 256,
+                4096 * 768 // (64 if self.bits == 1 else 4 << self.bits) // 256,
                 len(native) * 2,
                 1,
                 256,

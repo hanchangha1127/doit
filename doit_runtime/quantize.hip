@@ -7,30 +7,31 @@ extern "C" __global__ void quantize(const unsigned char *raw, unsigned char *dst
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int h = blockIdx.y;
     raw += (long long)h * (N / 2 + S);
-    dst += (long long)h * (C + P + S + (B==1 ? S : 0));
+    dst += (long long)h * (C + P + S + (B==1 ? S + S/2 : 0));
 #if DT_BITS == 1
-    // Preserve individual signs. Fit a shared 5-bit magnitude vector per four
-    // values, with the extra selector bit packed into a separate bit plane.
+    // Eight pairs, each using the better half of the magnitude codebook.
     const unsigned short *src = (const unsigned short*)raw;
-    unsigned lo=0, high=0;
+    unsigned table=0;
     #pragma unroll
     for (int j=0; j<8; ++j) {
-        unsigned x=src[i*8+j];
-        unsigned id=nearest[x];
-        lo |= (id&15) << (j*4);
-        high |= (id>>4) << j;
-    }
-    unsigned signs=0;
-    #pragma unroll
-    for (int j=0; j<4; ++j) {
-        unsigned word=((const unsigned*)raw)[4*i+j];
+        unsigned a=src[16*i+2*j], b=src[16*i+2*j+1];
+        int alt = (cost[2*a+1]+cost[2*b+1]) < (cost[2*a]+cost[2*b]);
+        table |= alt<<j;
+        unsigned u=nearest[2*a+alt], v=nearest[2*b+alt];
+        dst[C+8*i+j]=(u&15) | ((v&15)<<4);
+        unsigned pair=(u>>4) | ((v>>4)<<1);
+        unsigned word=a | (b<<16);
+        unsigned signs=0;
         #pragma unroll
-        for (int t=0;t<8;t++) signs |= ((word>>(4*t+3))&1) << (8*j+t);
+        for (int t=0;t<8;t++) signs |= ((word>>(4*t+3))&1) << t;
+        dst[8*i+j]=signs;
+        table |= pair << (8+2*j);
     }
-    ((unsigned*)dst)[i]=signs;
-    ((unsigned*)(dst+C))[i]=lo;
-    dst[C+P+i]=high;
-    dst[C+P+S+i]=raw[N/2+i];
+    dst[C+P+2*i]=table>>8;
+    dst[C+P+2*i+1]=table>>16;
+    dst[C+P+S+i]=table;
+    dst[C+P+S+S/2+2*i]=raw[N/2+2*i];
+    dst[C+P+S+S/2+2*i+1]=raw[N/2+2*i+1];
 #else
     if (i < S) dst[C+P+i] = raw[N/2+i];
     unsigned selectors = 0;

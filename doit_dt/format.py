@@ -194,7 +194,7 @@ def record_bytes(bits=0):
         return STRIDE
     quant_profile(bits)
     n = COMPONENTS[1][2] * 2
-    return 2 * (n * bits // 8 + n // (4 << bits) + (n // 32 if bits == 1 else 0) + n // 32)
+    return 2 * (n * bits // 8 + n // (4 << bits) + (3 * n // 64 if bits == 1 else 0) + n // 32)
 
 
 def expert_offset(slot, bits=0):
@@ -225,7 +225,7 @@ def expert_meta(bits=0):
         return dict(
             base,
             profile=quant_profile(bits),
-            layout="nano-sign-vector-mixed" if bits == 1 else "nano-palette-mixed",
+            layout="nano-paired-sign-vector-mixed" if bits == 1 else "nano-palette-mixed",
             main_bits=bits,
             main_stride=record_bytes(bits),
             palette_group=2 << bits,
@@ -238,7 +238,7 @@ def expert_meta(bits=0):
                     (
                         key + ".palettes",
                         half * record_bytes(bits) // 2 + n * bits // 8,
-                        n // (4 << bits) + (n // 32 if bits == 1 else 0),
+                        n // (4 << bits) + (3 * n // 64 if bits == 1 else 0),
                     ),
                     (key + ".weight_scale", (half + 1) * record_bytes(bits) // 2 - n // 32, n // 32),
                 )

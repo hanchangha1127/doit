@@ -58,7 +58,31 @@ def magnitude_book(codes):
             best = ratio
             book = centers / np.sqrt(1 - ratio)
     print(f"Q1 vector magnitude relative squared error {best:.5f}", flush=True)
-    return np.round(book, 6).tolist()
+    # A shared bit selects one of two magnitude tables per eight values.
+    # Alternate between assigning pairs to the cheaper table and refitting it.
+    pairs = key.reshape(-1, 2)
+    base = book * np.sqrt(1 - best)
+    best_pair = np.inf
+    for _ in range(5):
+        centers = np.stack([base, base[rng.permutation(32)][:, rng.permutation(4)]])
+        for _ in range(34):
+            dist = ((data[:, None, None, :] - centers[None]) ** 2).sum(-1)
+            ids = dist.argmin(2)
+            loss = dist.min(2)[pairs].sum(1)
+            labels = loss.argmin(1)
+            ratio = loss.min(1).sum() / (count @ (data**2).sum(1))
+            if ratio < best_pair:
+                best_pair = ratio
+                pair_book = centers.copy()
+            for label in range(2):
+                weight = np.bincount(pairs[labels == label].flatten(), minlength=len(data))
+                idx = ids[:, label]
+                pop = np.bincount(idx, weight, minlength=32)
+                means = np.array([np.bincount(idx, col * weight, minlength=32) for col in data.T]).T
+                active = pop > 0
+                centers[label, active] = means[active] / pop[active, None]
+    print(f"Q1 paired magnitude relative squared error {best_pair:.5f}", flush=True)
+    return np.round(pair_book.reshape(-1, 4) / np.sqrt(1 - best_pair), 6).tolist()
 
 
 def train(codes, bits):
