@@ -239,6 +239,28 @@ def small_checkpoint(folder):
     )
 
 
+class FlashQuantFormat(unittest.TestCase):
+    def test_pq_v2_metadata_and_roundtrip(self):
+        with flash_package() as dt:
+            f = dt.format
+            self.assertEqual(f.quant_profile(3, 2), "flash-q3-v2")
+            self.assertEqual(f.SCALE_BYTES, 129_024)
+            expected = {3: 7_139_328, 2: 6_451_200, 1: 5_763_072}
+            for bits, layout in ((3, (8, 4)), (2, (7, 3)), (1, (6, 2))):
+                self.assertEqual(f.record_bytes(bits, 2, layout), expected[bits])
+                meta = f.expert_meta(bits, 2, "0" * 64, layout, escape_count=123)
+                self.assertEqual(meta["profile"], f"flash-q{bits}-v2")
+                self.assertEqual(meta["layout"], "flash-pq-dim4")
+                self.assertEqual(meta["escape_count"], 123)
+                table = b"".join(f.descriptor(i, bytes(32), bits, 2, layout) for i in range(f.SLOTS))
+                length = f.expert_offset(f.SLOTS - 1, bits, 2, layout) + f.STRIDE + 123
+                prefix = f.make_prefix(
+                    "experts", meta, length, f.SLOTS, bytes(32), table, bits, 2, layout
+                )
+                decoded, _, _ = f.decode_prefix(prefix, "experts", length, bits, 2)
+                self.assertEqual(decoded, meta)
+
+
 class FlashConversion(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()

@@ -4,6 +4,10 @@
 
 The runtime supports an experimental Flash text path. A fresh process reads the Flash profile, selects the 40-head GDP and 32-head MQA kernels, and uses the model's logit-space router bias. It maps input embeddings by token, prioritizes MTP on GPU and streams nonresident main experts from the SSD.
 
+## Quantized Flash Q3, Q2 and Q1
+
+The 18,432 main routed Flash FFNs are also available in sensitivity-guided v2 product quantization: [Q3 · 175.57 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q3), [Q2 · 162.89 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q2) and [Q1 · 150.21 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q1). They use the same Q3=(8,4), Q2=(7,3), Q1=(6,2) W1/W2 vector-bit layouts and scale compression as Nano v2. Core, Vision and all 512 MXFP4 draft experts match Native. The model IDs are `doit-flash-q3`, `doit-flash-q2` and `doit-flash-q1`. See [quantization details, checksums and quality results](quant.md#flash-q3-q2-and-q1-v2).
+
 ## Flash prefill
 
 Use the [Flash prefill report](../reports/flash-prefill.json) to distinguish the time from model selection to readiness, the time from sending a prompt to the first token (TTFT), and actual generation speed. The GPU is still gated by storage bandwidth on the tested external SSD.

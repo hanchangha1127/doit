@@ -14,7 +14,7 @@ import psutil
 import torch
 from .memory import headroom
 
-from doit_dt import _quant_bits
+import doit_dt
 from doit_dt.format import (
     record_bytes,
     FLASH,
@@ -29,7 +29,7 @@ from doit_dt.reader import Part
 from collections import OrderedDict
 
 GIB = 1024**3
-MAIN_STRIDE = record_bytes(_quant_bits)
+MAIN_STRIDE = record_bytes(doit_dt._quant_bits)
 
 
 def staging(buf,draft,main_stride=None):
@@ -50,8 +50,8 @@ class ExpertCache:
     def __init__(self, folder, stats, capacity=128):
         if not 10 <= capacity <= 512:
             raise ValueError("expert slots per layer must be in [10,512]")
-        self.part = Part(folder, "experts", _quant_bits)
-        self.main_stride=record_bytes(_quant_bits, self.part.version, self.part.layout or None)
+        self.part = Part(folder, "experts", doit_dt._quant_bits)
+        self.main_stride=record_bytes(doit_dt._quant_bits, self.part.version, self.part.layout or None)
         self.stats, self.capacity = stats, capacity
         self.pool = ThreadPoolExecutor(4, thread_name_prefix="dt-read")
         self.policy = "adaptive"
@@ -247,15 +247,17 @@ class ExpertCache:
             0,
             min(free - (3.4 if vision else 2.95) * GIB, psutil.virtual_memory().available - 5.5 * GIB),
         )
-        records = min(int(usable // STRIDE), PER_LAYER * (len(MAIN) + int(mtp)))
+        drafts = min(PER_LAYER, int(usable // STRIDE)) if mtp else 0
         if slots:
-            records = min(records, slots * (len(MAIN) + int(mtp)))
+            drafts = min(drafts, slots)
+        main_budget = max(0, usable - drafts * STRIDE)
+        main_records = min(int(main_budget // self.main_stride), PER_LAYER * len(MAIN))
+        if slots:
+            main_records = min(main_records, slots * len(MAIN))
         self.preload_bytes = 0
         keys = ([DRAFT] if mtp else []) + list(MAIN)
         while True:
-            drafts = min(PER_LAYER, records) if mtp else 0
-            remaining = records - drafts
-            assigned = placement(hist, LAYERS, remaining)
+            assigned = placement(hist, LAYERS, main_records)
             self.bank_sizes = {k: len(assigned[k[0]]) for k in MAIN}
             if mtp:
                 self.bank_sizes[DRAFT] = drafts
@@ -264,10 +266,13 @@ class ExpertCache:
                     self.ensure(key)
                 break
             except torch.cuda.OutOfMemoryError:
-                if records == 0:
+                if main_records == 0 and drafts == 0:
                     raise
                 self.reset()
-                records = max(0, records - 64)
+                if main_records:
+                    main_records = max(0, main_records - 64)
+                else:
+                    drafts = max(0, drafts - 64)
         if drafts:
             self._bulk(list(range(MAIN_SLOTS, MAIN_SLOTS + drafts)), self.banks[DRAFT])
             self.tables[DRAFT].order.update((i, i) for i in range(drafts))
@@ -287,9 +292,10 @@ class ExpertCache:
                     self.direct.add(key)
                 self.stats["load_pct"] = 50 + int(25 * (n + 1) / len(MAIN))
             torch.cuda.synchronize()
-        self.capacity = remaining // len(MAIN)
+        self.capacity = max(1, main_records // len(MAIN))
         self.ram_limit = min(
-            MAIN_SLOTS, max(0, int((psutil.virtual_memory().available - 5 * GIB) // STRIDE))
+            MAIN_SLOTS,
+            max(0, int((psutil.virtual_memory().available - 5 * GIB) // self.main_stride)),
         )
         if hist and self.auto:
             selected = boot_order(hist, LAYERS, assigned)[: self.ram_limit]
@@ -299,7 +305,7 @@ class ExpertCache:
                 jobs = []
                 for layer, i in selected[j : j + 32]:
                     slot = slot_of(layer, i)
-                    block = self._host_record()
+                    block = self._host_record(self.main_stride)
                     jobs.append((slot, block, self.pool.submit(self._read, slot, block.numpy())))
                 for slot, block, job in jobs:
                     job.result()
@@ -308,7 +314,7 @@ class ExpertCache:
             # Preload order is hottest first. Reclaim the cold end first if
             # the driver reduces the available UMA budget during prefill.
             self.ram = OrderedDict(reversed(self.ram.items()))
-            self.preload_bytes += STRIDE * len(self.ram)
+            self.preload_bytes += self.main_stride * len(self.ram)
         self.primed = (mtp, vision)
         self.refresh_stats()
         self.stats.update(
@@ -317,11 +323,11 @@ class ExpertCache:
             preload_bytes=self.preload_bytes,
             load_pct=100,
             cache_slots=self.capacity,
-            cache_capacity=records * STRIDE,
+            cache_capacity=sum(b.numel() for b in self.banks.values()),
             phase="idle",
         )
         print(
-            f"Flash: {drafts} draft experts resident, {remaining} main GPU slots, "
+            f"Flash: {drafts} draft experts resident, {main_records} main GPU slots, "
             f"{len(self.ram)}/{self.ram_limit} host slots preloaded",
             flush=True,
         )
@@ -381,7 +387,7 @@ class ExpertCache:
                         buf = self.ram.pop(obsolete.pop(0))
                     elif len(self.ram) < self.ram_limit:
                         try:
-                            buf = self._host_record()
+                            buf = self._host_record(self.stride(mtp))
                         except (MemoryError, OSError):
                             self.ram_limit = len(self.ram)
                             continue
@@ -501,7 +507,7 @@ class ExpertCache:
         elif self.auto:
             # Recover after a transient memory spike without a second SSD warmup.
             # Only allocate on actual eviction, at most 128 new slots per interval.
-            extra = max(0, int((available - (5 if FLASH else 6) * GIB) // STRIDE))
+            extra = max(0, int((available - (5 if FLASH else 6) * GIB) // self.main_stride))
             if not FLASH:
                 extra = min(128, extra)
             capacity = sum(
@@ -537,7 +543,7 @@ class ExpertCache:
             self.local.fp = self.part.path.open("rb", buffering=0)
             self.handles.append(self.local.fp)
         fp = self.local.fp
-        fp.seek(expert_offset(slot, _quant_bits, self.part.version, self.part.layout or None))
+        fp.seek(expert_offset(slot, doit_dt._quant_bits, self.part.version, self.part.layout or None))
         if fp.readinto(dst) != dst.nbytes:
             raise IOError(f"Incomplete expert record {slot}")
 

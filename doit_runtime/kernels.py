@@ -76,7 +76,7 @@ class Wave32:
     def __init__(self, bits=None, version=1, escapes=b"", layout=None):
         # The worker selects its DT profile before constructing the kernels.
         # W1 and W2 row counts are the two output widths in the packed record.
-        from doit_dt.format import COMPONENTS, FLASH, STRIDE, record_bytes, palettes, pq_books, pq_layout, SCALE_ESCAPES
+        from doit_dt.format import COMPONENTS, FLASH, STRIDE, record_bytes, palettes, pq_books, pq_layout
         from doit_dt import _quant_bits
 
         bits = _quant_bits if bits is None else bits
@@ -84,7 +84,7 @@ class Wave32:
         self._main_stride = record_bytes(bits, version, self.layout or None)
         self.escapes = None
         if version == 2:
-            if not bits or len(escapes) != SCALE_ESCAPES:
+            if not bits or not len(escapes):
                 raise ValueError("Missing compact scale stream")
             self.escapes = torch.frombuffer(escapes, dtype=torch.uint8).cuda()
 
@@ -148,7 +148,7 @@ class Wave32:
         self.current_layout = None
         self.layouts_by_layer = {}
         if bits:
-            extra = [f"-DDT_BITS={bits}".encode(), f"-DDT_ESCAPES={SCALE_ESCAPES}".encode()]
+            extra = [f"-DDT_BITS={bits}".encode(), f"-DDT_ESCAPES={len(escapes)}".encode()]
             if version == 2:
                 books = pq_books()
                 per_layer = isinstance(self.layout[0], (list, tuple))

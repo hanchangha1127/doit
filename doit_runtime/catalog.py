@@ -11,6 +11,10 @@ PROFILES = {
         for bits in (3, 2, 1)
     },
     "doit-flash": ("flash", "NemoChonk Flash", "422B", "NemoChonk-Flash-422B-A24B"),
+    **{
+        f"doit-flash-q{bits}": (f"flash-q{bits}", f"Flash Q{bits}", "422B", "NemoChonk-Flash-422B-A24B")
+        for bits in (3, 2, 1)
+    },
 }
 
 
@@ -40,7 +44,7 @@ def inspect_set(folder, model, expert_dir=None):
         with path.open("rb") as fp:
             b = fp.read(4096)
             version=2 if q and int.from_bytes(b[14:16],"little")==20+int(q) else 1
-            profile=f"nano-q{q}-v{version}" if q and role=="experts" else prefix+"-native-v1"
+            profile=f"{prefix}-q{q}-v{version}" if q and role=="experts" else prefix+"-native-v1"
             expected=model_key+hashlib.sha256(model_key+profile.encode()).digest()[:16]
             if (
                 len(b) != 4096

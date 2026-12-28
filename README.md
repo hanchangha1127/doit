@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs each preview from three `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. HIP kernels read native MXFP4 and Nano Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
+doit runs each preview from three `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. HIP kernels read native MXFP4 and Nano or Flash Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
@@ -22,6 +22,7 @@ doit runs each preview from three `.dt` files. The engine preloads frequent expe
 - **[Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main)** · all three verified files, 63.33 GB. [Checksums](reports/nano-native.json).
 - **Nano routed FFNs v2** · [Q3 · 44.70 GB](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q3) · [Q2 · 41.88 GB](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q2) · [Q1 · 39.06 GB](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Q1) · [Sensitivity, layout, checksums and quality checks](docs/quant.md). Original MXFP4 MTP, Core and Vision.
 - **[Flash DT Native](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Native)** · [Conversion and restore instructions](docs/flash.md) · [77,432 verified tensors](reports/flash-native.json). Experimental Flash text inference is available. Read the [memory and speed notes](docs/flash.md) before switching.
+- **Flash routed FFNs v2** · [Q3 · 175.57 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q3) · [Q2 · 162.89 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q2) · [Q1 · 150.21 GB](https://huggingface.co/HCHs/NemoChonk-Flash-422B-A24B-Preview-DT-Q1) · [Layout, checksums and quality checks](docs/quant.md#flash-q3-q2-and-q1-v2). Original MXFP4 MTP, Core and Vision.
 - The original Nano weights can also be downloaded and converted locally with the commands below.
 
 ## Quick start
@@ -50,7 +51,7 @@ Open [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monit
 
 ## Model switching
 
-The application discovers complete, validated DT profiles in sibling folders. Select **Nano**, an installed **Nano Q** profile or **Flash** from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. For quantized Nano, pass `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1`. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
+The application discovers complete, validated DT profiles in sibling folders. Select **Nano**, an installed **Nano Q** profile, **Flash** or an installed **Flash Q** profile from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. For quantized Nano, pass `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1`; for quantized Flash, pass `doit-flash-q3`, `doit-flash-q2` or `doit-flash-q1`. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
 
 ## Local API
 

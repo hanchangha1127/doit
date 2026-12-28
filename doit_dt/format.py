@@ -179,13 +179,15 @@ def expert_names(slot):
     return [f"{key}.{layer}.experts.{expert}.{name}" for name, _, _ in COMPONENTS]
 
 
-SCALE_ESCAPES = 36404842  # Fixed by the pinned Nano checkpoint
-SCALE_BYTES = 36864  # 98,304 two-bit codes and 3,072 little-endian escape cursors per projection
+N_WEIGHTS = COMPONENTS[1][2] * 2
+SCALE_ESCAPES = 36404842 if not FLASH else 0  # Nano is fixed; Flash stores the measured count in metadata.
+SCALE_BYTES = N_WEIGHTS // 128 + N_WEIGHTS // 256  # 2-bit codes plus 32-scale escape cursors per projection
 PQ_LAYOUTS = {1: (6, 2), 2: (7, 3), 3: (8, 4)}  # final per-dim4 selector bits for W1, W2
 
 
 def pq_books():
-    data = json.loads(Path(__file__).with_name("nano_pq_books.json").read_bytes())
+    name = "flash_pq_books.json" if FLASH else "nano_pq_books.json"
+    data = json.loads(Path(__file__).with_name(name).read_bytes())
     for proj in ("0", "1"):
         require(proj in data, "Missing PQ projection")
         for bits, book in data[proj].items():
@@ -197,8 +199,8 @@ def pq_books():
 
 def quant_profile(bits, version=1):
     require(version in (1, 2), "Unsupported quantization version")
-    require(not FLASH and type(bits) is int and bits in (1, 2, 3), "Expected Nano Q1, Q2 or Q3")
-    return f"nano-q{bits}-v{version}"
+    require(type(bits) is int and bits in (1, 2, 3), "Expected Q1, Q2 or Q3")
+    return f"{_variant}-q{bits}-v{version}"
 
 
 def palettes(bits):
@@ -257,10 +259,12 @@ def descriptor(slot, digest, bits=0, version=1, layout=None):
     )
 
 
-def expert_meta(bits=0, version=1, escape_sha=None, layout=None):
+def expert_meta(bits=0, version=1, escape_sha=None, layout=None, escape_count=None):
     if version == 2:
         import base64
         require(bits in (1, 2, 3), "Missing PQ profile")
+        escape_count = SCALE_ESCAPES if escape_count is None else escape_count
+        require(type(escape_count) is int and escape_count >= 0, "Invalid escape count")
         layout = pq_layout(bits, layout)
         books = pq_books()
         per_layer = isinstance(layout[0], (list, tuple))
@@ -276,7 +280,7 @@ def expert_meta(bits=0, version=1, escape_sha=None, layout=None):
             book_bits = None
             b1, b2 = layout
             chosen = [books[str(p)][str(b)] for p, b in enumerate(layout)]
-        n = COMPONENTS[1][2] * 2
+        n = N_WEIGHTS
         require(isinstance(escape_sha, str) and len(escape_sha) == 64 and bytes.fromhex(escape_sha).hex() == escape_sha, "Missing escape checksum")
         base = expert_meta()
         values = [x for book in chosen for row in book for x in row]
@@ -295,12 +299,12 @@ def expert_meta(bits=0, version=1, escape_sha=None, layout=None):
         return dict(
             base,
             profile=quant_profile(bits, 2),
-            layout="nano-pq-dim4",
+            layout=f"{_variant}-pq-dim4",
             projection_bits=[b1, b2] if per_layer else list(layout),
             main_stride=size,
             mtp_offset=expert_offset(MAIN_SLOTS, bits, 2, layout),
             escape_offset=expert_offset(SLOTS - 1, bits, 2, layout) + STRIDE,
-            escape_count=SCALE_ESCAPES,
+            escape_count=escape_count,
             escape_sha256=escape_sha,
             scale_codes=[119, 120, 121, "escape"],
             scale_cursor_group=32,
@@ -436,6 +440,7 @@ def decode_prefix(buf, part, file_size, bits=0, version=1, layout=None):
     if expert and bits and version == 2:
         layout = [tuple(x) for x in meta["layer_bits"]] if "layer_bits" in meta else tuple(meta.get("projection_bits", ()))
         require(len(layout) in (2, len(LAYERS)), "Missing PQ layout")
+    escape_count = meta.get("escape_count", SCALE_ESCAPES) if expert and bits and version == 2 else 0
     require(
         (codec, stride)
         == (
@@ -454,8 +459,8 @@ def decode_prefix(buf, part, file_size, bits=0, version=1, layout=None):
     if expert:
         require(
             count == SLOTS
-            and nb == MAIN_SLOTS * record_bytes(bits, version, layout) + PER_LAYER * STRIDE + (SCALE_ESCAPES if version == 2 else 0)
-            and meta == expert_meta(bits, version, meta.get("escape_sha256"), layout),
+            and nb == MAIN_SLOTS * record_bytes(bits, version, layout) + PER_LAYER * STRIDE + escape_count
+            and meta == expert_meta(bits, version, meta.get("escape_sha256"), layout, escape_count),
             "Invalid expert dimensions",
         )
         for slot, values in enumerate(RECORD.iter_unpack(table)):

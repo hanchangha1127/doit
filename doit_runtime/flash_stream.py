@@ -40,8 +40,13 @@ def layout(group, pairs, resident=None):
 class TransferRing:
     """Host readers can fill six slices while the GPU consumes two device slices."""
 
-    def __init__(self, ring):
-        self.host = [buf[i : i + BATCH] for buf in ring for i in range(0, len(buf) - BATCH + 1, BATCH)]
+    def __init__(self, cache):
+        self.cache = cache
+        self.host = [
+            buf[i : i + BATCH]
+            for buf in cache.ring
+            for i in range(0, len(buf) - BATCH + 1, BATCH)
+        ]
         self.transfer = torch.cuda.Stream()
         self.scratch = torch.empty((2, BATCH, STRIDE), device="cuda", dtype=torch.uint8)
         self.transfer.wait_stream(torch.cuda.current_stream())
@@ -55,14 +60,15 @@ class TransferRing:
             self.release[i] = None
         return self.host[i]
 
-    def copy(self, index, count):
+    def copy(self, index, count, mtp):
         device_index = self.cursor % 2
         self.cursor += 1
-        bank = self.scratch[device_index]
+        bank = self.cache.stage(self.scratch[device_index], mtp)
+        host = self.cache.stage(self.host[index], mtp)
         with torch.cuda.stream(self.transfer):
             if self.consumed[device_index] is not None:
                 self.transfer.wait_event(self.consumed[device_index])
-            bank[:count].copy_(self.host[index][:count], non_blocking=True)
+            bank[:count].copy_(host[:count], non_blocking=True)
             event = self.transfer.record_event()
             self.release[index] = event
         return device_index, bank, event
@@ -88,7 +94,7 @@ def stream(cache, layer, ids, mtp, latent, kernel):
     cache.record_routes(mtp, ids.numel(), sum(len(pairs[i]) for i in local), len(ram), len(cold))
     stats["group_savings"] += ids.numel() - len(pairs)
     if not hasattr(cache, "transfer_ring"):
-        cache.transfer_ring = TransferRing(cache.ring)
+        cache.transfer_ring = TransferRing(cache)
     ring = cache.transfer_ring
     retain = cache.flash_admission(layer, mtp, pairs, cold, ram)
     values = latent.float().contiguous()
@@ -107,6 +113,7 @@ def stream(cache, layer, ids, mtp, latent, kernel):
         while free and next_group < len(groups):
             i = free.pop()
             buf = ring.acquire(i)
+            stage = cache.stage(buf, mtp)
             group = groups[next_group]
             next_group += 1
             pending = []
@@ -114,13 +121,13 @@ def stream(cache, layer, ids, mtp, latent, kernel):
                 for row, e in enumerate(group):
                     old = cache.ram[slot_of(layer, e, mtp)]
                     pending.append(
-                        cache.pool.submit(buf[row].numpy().__setitem__, slice(None), old.numpy())
+                        cache.pool.submit(cache._copy_host, stage[row], old)
                     )
             else:
                 for start, end in contiguous_runs(group):
                     pending.append(
                         cache.pool.submit(
-                            cache._read, slot_of(layer, group[start], mtp), buf[start:end].numpy()
+                            cache._read, slot_of(layer, group[start], mtp), stage[start:end].numpy()
                         )
                     )
                 stats["io_calls"] += len(pending)
@@ -157,11 +164,11 @@ def stream(cache, layer, ids, mtp, latent, kernel):
                 for job in jobs:
                     job.result()
                 stats["host_wait_s"] += perf_counter() - start
-                dev, bank, event = ring.copy(i, len(group))
+                dev, bank, event = ring.copy(i, len(group), mtp)
                 compute = torch.cuda.current_stream()
                 compute.wait_event(event)
                 execute(bank, group)
-                retain(group, ring.host[i], bank)
+                retain(group, cache.stage(ring.host[i], mtp), bank)
                 ring.consumed[dev] = compute.record_event()
                 free.append(i)
                 # Reuse other available buffers before waiting for this DMA.

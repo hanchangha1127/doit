@@ -1,0 +1,33 @@
+{
+  "profile": "flash-q1-v2",
+  "source_experts_sha256": "32aa49f97c62457ca954f8b8a88fd1bca329055086ac1cd7b5eaf1f730c15f96",
+  "main_slots": 18432,
+  "main_bits": 1,
+  "mtp_slots": 512,
+  "mtp_format": "MXFP4",
+  "mtp_record_bytes": 11698176,
+  "files": {
+    "flash-experts.dt": {
+      "size": 113502788150,
+      "sha256": "497959a9006ab583f00fe9c516c130010a04239b61040068861a30eef7c2df4d"
+    },
+    "flash-core.dt": {
+      "size": 33305919488,
+      "sha256": "f0a9b006e8c2be7bcac8c25703d4eaeea3deb219aa473adc120f0b5b03cd79f7"
+    },
+    "flash-vision.dt": {
+      "size": 3396403200,
+      "sha256": "019cb4023cb7513dcc2e893a237b8b6834b829aa9489e8de2ba2ccf48b2c52c3"
+    }
+  },
+  "projection_bits": [
+    6,
+    2
+  ],
+  "layer_bits": null,
+  "main_record_bytes": 5763072,
+  "main_bits_including_metadata": 2.119103,
+  "scale_escape_bytes": 1286281782,
+  "escape_sha256": "0c048eb7d97df7fd9c15270ae5c2b18164522b71aa19c407ee33f12a9c0cc408",
+  "mtp_payload_sha256": "8050f1ba6c40393fb02a0cb6bf43af5e14dbfd7759cd7efffe0ba2ea408d2619"
+}

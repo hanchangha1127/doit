@@ -113,3 +113,28 @@ The first 512 groups (W1) use 8-bit IDs and the second 512 groups (W2) use 4-bit
 The 98,304 native E8M0 scale bytes per projection are compressed into 2-bit codes for exponents 119, 120 and 121; code 3 selects a verbatim exception. Each 32-scale block stores the global starting index of its exceptions in the cursor table. Exceptions form one shared append-only stream of 36,404,842 bytes at the end of the file, protected by its own SHA-256. The decoder expands the original scales exactly. The HIP kernel reads packed records directly from GPU banks or pinned transfer buffers, reconstructs each lane's eight weights in registers and applies the scale during the dot product; no expanded weight buffer is written.
 
 The MTP bank uses the native kernel. Core and Vision files are unchanged Native files. The legacy v1 reader remains supported for older local installations.
+
+## Flash Q3, Q2 and Q1 v2
+
+Flash uses the same sign-plus-dim4-vector format, bit allocations and compact scale stream as Nano v2. Only W1 and W2 of the 18,432 main routed experts are requantized. The 512 MTP experts, Core and Vision remain byte-identical to Flash Native. Flash W1 has shape 7168×1536 and W2 has shape 1536×7168, so a record is 3.5 times larger than the Nano record. The shared Nano sensitivity-guided dim4 books were evaluated on held-out Flash MXFP4 blocks and produced lower weighted error than books retrained on that Flash sample, so Flash embeds the same verified vector books.
+
+| Flash profile | W1/W2 selector bits | Main record bytes | Effective bits per main weight | Experts file GB | Complete set GB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native | MXFP4 | 11,698,176 | 4.250 | 221.612 | 258.315 |
+| Q3 | 8 / 4 | 7,139,328 | 2.619 | 138.870 | 175.572 |
+| Q2 | 7 / 3 | 6,451,200 | 2.369 | 126.186 | 162.889 |
+| Q1 | 6 / 2 | 5,763,072 | 2.119 | 113.503 | 150.205 |
+
+Flash has 36 routed layers and 18,944 total expert slots. Its E8M0 scale distribution contains more low exponents than Nano, so the same lossless two-bit scale codec produces a 1,286,281,782-byte exception stream shared at the end of each quantized experts file. The v2 header stores the measured exception count in metadata. Core and Vision are hard-linked locally from Native when built on the same F: volume and are uploaded as regular files to each public model repository.
+
+Build and verify from Native on the F: drive:
+
+```bash
+python quantize_flash.py --bits 3 2 1
+python verify_flash_quant.py --bits 3 --compare-native ../NemoChonk-Flash-422B-A24B-Preview-DT-Native --write-report reports/flash-q3-v2.json
+python smoke_flash_quant.py --bits 3 --report reports/flash-q3-v2-smoke.json
+```
+
+The Flash API IDs are `doit-flash-q3`, `doit-flash-q2` and `doit-flash-q1`. Flash text inference remains experimental and is expected to stream substantial main-expert traffic on 64 GiB systems. Q reports: [Q3](../reports/flash-q3-v2.json), [Q2](../reports/flash-q2-v2.json), [Q1](../reports/flash-q1-v2.json).
+
+On the 219-position mixed next-token diagnostic ([report](../reports/flash-quant-quality-v2.json)), agreement with Flash Native was **87.21%** for Q3 (mean KL 0.06791), **86.76%** for Q2 (0.10137) and **77.63%** for Q1 (0.24296). These are short synthetic checks and do not establish long-context or vision quality. Flash Q3/Q2/Q1 each passed two greedy runtime smoke prompts (`4` and `Paris`) with MTP3.

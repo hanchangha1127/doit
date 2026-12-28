@@ -2,7 +2,10 @@
 // Each thread owns four 8-weight units, so its b-bit index stream is byte aligned.
 extern "C" __global__ void pq_encode(const unsigned char *raw, const unsigned short *lookup,
                                      unsigned char *out) {
-    constexpr int N = 4096 * 768, units = N / 8;
+#ifndef DT_N
+#define DT_N (4096 * 768)
+#endif
+    constexpr int N = DT_N, units = N / 8;
     constexpr int H1 = units + DT_B1 * units / 4 + DT_SCALE;
     constexpr int H2 = units + DT_B2 * units / 4 + DT_SCALE;
     constexpr int D1 = H1 - DT_SCALE, D2 = H2 - DT_SCALE, OUT = D1 + D2;
