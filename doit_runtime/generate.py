@@ -227,6 +227,8 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
         model.prefix.remember(ids, state, h)
     stats["prefix_bytes"] = model.prefix.total
     torch.cuda.current_stream().synchronize()
+    if hasattr(model.cache, "packed_transfer"):
+        del model.cache.packed_transfer
     stats["prefill_seconds"] = time.perf_counter() - start
     stats.update(
         prefill_wait_s=stats["host_wait_s"],

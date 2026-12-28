@@ -37,6 +37,21 @@ The Windows memory policy for gfx1151 uses the smaller of the available WDDM pro
 
 A separate code generation check with a Low per-request override streamed 62 tokens including 44 thinking tokens. It produced a Python function and accepted 27 of 34 draft proposals. Measured TG was 5.62 tok/s and mean TG GPU utilization was 32.9%. The 80% sustained target remains open for both phases.
 
+### Native MXFP4 optimization (2026-12-28)
+
+The unquantized Native set was measured on the internal NVMe copy of `nano-experts.dt` at `C:\Users\asus\Desktop\project`, with automatic residency, MTP3, Thinking Off, greedy sampling, a 4,096-token tile and the same 4,044-token retrieval prompt. Both versions returned `black`. The [baseline commit](https://github.com/hanchangha1127/doit/tree/8e477fc) and the optimized working tree were run back to back on the same host.
+
+| Version | PP tok/s | Time to first token | Requested expert bytes | GPU slots per layer |
+| --- | ---: | ---: | ---: | ---: |
+| [Baseline 8e477fc](../reports/native-baseline-long.json) | 117.04 | 34.60 s | 12.28 GB | 261 |
+| [Optimized](../reports/native-optimized-long.json) | **199.62** | **20.28 s** | **11.67 GB** | **284** |
+
+Prompt processing improved by **1.70×** and time to first token fell by **41.4%**. The optimized path uses 16-route weight reuse in the packed HIP kernel, vectorized FP32 input loads, pinned routing indices, two device transfer banks with a separate HIP transfer stream, fused dense-expert activation, and the existing HIP four-tap convolution for Native GDP layers during long prompts. The automatic GPU expert budget increased from 23.56 GiB to 25.64 GiB while keeping the same host reserve. The runtime still reads each required expert once per tile; fewer records were requested because more layers were GPU-resident and host hits were served from RAM.
+
+For decode, a 96-token English explanation prompt produced 50 target verification passes and 45 accepted MTP candidates in both versions. The [baseline decode run](../reports/native-baseline-decode.json) measured 7.55 tok/s and requested 2,517 expert records. The [optimized decode run](../reports/native-optimized-decode.json) measured 7.51 tok/s and requested 2,407 records. Decode now packs duplicate routes to the same expert into shared weight spans, which removes repeated expert reads across MTP verification tokens. Decode remains sensitive to storage latency and small-kernel launch overhead; the measured generation rate is effectively unchanged within run-to-run variation.
+
+The Windows PDH GPU-engine counters stopped reporting nonzero values during later repeated measurements. Earlier runs of the optimized prefill path, while the counters were available, averaged 77–79% GPU activity with 26–28 of 39–41 samples at or above 80%, compared with 57.7% on the baseline NVMe run. Sustained 80% is therefore improved but not yet guaranteed. The Q3, Q2 and Q1 v2 sets also passed the four-case runtime smoke test with this engine; [Q3](../reports/nano-q3-v2-smoke-final.json), [Q2](../reports/nano-q2-v2-smoke-final.json) and [Q1](../reports/nano-q1-v2-smoke-final.json) now keep all 14,848 expert records across GPU and host memory on this 64 GiB APU.
+
 ## Cache replay
 
 [Replay report](../reports/cache-replay.json). Five short synthetic requests covered arithmetic, Korean, Python, a repeated question and an image. The original route trace had 54,110 choices. At 128 entries per layer the LRU baseline requested 10,814 records. Frequency with a 0.98 decay per batch requested 9,518 records, about 12.0% fewer. Hits rose from 68.25% to 73.23%. In a separate live run both policies produced identical answers on these prompts. Fewer requested records did not guarantee lower total time.

@@ -130,6 +130,22 @@ __device__ __forceinline__ void load8(const unsigned char *rec, int unit, int e,
 #endif
 }
 
+__device__ __forceinline__ unsigned short float_to_bf16(float value) {
+  unsigned bits = __float_as_uint(value);
+  bits += 0x7fffu + ((bits >> 16) & 1u);
+  return (unsigned short)(bits >> 16);
+}
+
+extern "C" __global__ void dense_act(const unsigned short* a, unsigned short* b, long long n) {
+  long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  float x = __uint_as_float((unsigned)a[idx] << 16);
+  float y = tanhf(fmaxf(x, 0.f) * 0.0625f);
+  float s = __fmul_rn(y, 16.f);
+  float v = __fmul_rn(s, s);
+  b[idx] = float_to_bf16(v);
+}
+
 extern "C" __global__ void expert_linear(
   const unsigned char* bank, const int* slots, const float* x, float* y, int mode, const unsigned char* escapes DT_DYN_ARGS) {
   const int second = mode & 1;
@@ -175,9 +191,12 @@ extern "C" __global__ void expert_linear(
 }
 
 // Grouped prompt path. One wave reads one packed weight row and reuses
-// each decoded group for up to four adjacent routes to the same expert.
-extern "C" __global__ void expert_four(
-  const unsigned char* bank, const int* spans, const float* x, float* y, int second, const unsigned char* escapes DT_DYN_ARGS) {
+// each decoded group for adjacent routes to the same expert. Compile-time
+// route packs let larger prompts amortize weight decode and memory traffic.
+template<int PACK>
+__device__ __forceinline__ void expert_pack_body(
+  const unsigned char* bank, const int* spans, const float* x, float* y, int second,
+  const unsigned char* escapes, int b1, int b2, int off1, int off2) {
   int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   int lane = threadIdx.x % 32;
   const int* span = spans + blockIdx.y*3;
@@ -195,26 +214,39 @@ extern "C" __global__ void expert_four(
   const unsigned char* rec = bank + (long long)span[0]*(2*Q_HALF) + (second ? Q_HALF : 0);
   const int half = Q_HALF;
 #endif
-  float sums[4]={0,0,0,0};
+  float sums[PACK];
+  #pragma unroll
+  for(int r=0;r<PACK;r++) sums[r]=0.f;
   for(int j=lane; j<k/8; j+=32){
     float w[8];
     int e=read_scale(rec,row*(k/32)+j/4,escapes,half);
     load8(rec, row*(k/8)+j, e, second, w DT_DYN_PASS);
-    float sub[4]={0,0,0,0};
+    float sub[PACK];
     #pragma unroll
-    for(int t=0;t<8;t++){
-      float a=w[t];
-      #pragma unroll
-      for(int r=0;r<4;r++){
-        if(r<count) sub[r]=__builtin_fmaf(x[(start+r)*k+j*8+t],a,sub[r]);
+    for(int r=0;r<PACK;r++) sub[r]=0.f;
+    #pragma unroll
+    for(int r=0;r<PACK;r++){
+      if(r<count){
+        const float4* p = (const float4*)(x + (start+r)*k + j*8);
+        float4 a = p[0], b = p[1];
+        float v = sub[r];
+        v = __builtin_fmaf(a.x, w[0], v);
+        v = __builtin_fmaf(a.y, w[1], v);
+        v = __builtin_fmaf(a.z, w[2], v);
+        v = __builtin_fmaf(a.w, w[3], v);
+        v = __builtin_fmaf(b.x, w[4], v);
+        v = __builtin_fmaf(b.y, w[5], v);
+        v = __builtin_fmaf(b.z, w[6], v);
+        v = __builtin_fmaf(b.w, w[7], v);
+        sub[r] = v;
       }
     }
     float scale=e?__uint_as_float((unsigned)e<<23):0x1.0p-127f;
     #pragma unroll
-    for(int r=0;r<4;r++) sums[r]=__builtin_fmaf(sub[r],scale,sums[r]);
+    for(int r=0;r<PACK;r++) sums[r]=__builtin_fmaf(sub[r],scale,sums[r]);
   }
   #pragma unroll
-  for(int r=0;r<4;r++){
+  for(int r=0;r<PACK;r++){
     if(r<count){
       #pragma unroll
       for(int d=16;d;d>>=1) sums[r]+=__shfl_down(sums[r],d,32);
@@ -229,6 +261,22 @@ extern "C" __global__ void expert_four(
     }
   }
 }
+
+extern "C" __global__ void expert_four(
+  const unsigned char* bank, const int* spans, const float* x, float* y, int second, const unsigned char* escapes DT_DYN_ARGS) {
+  expert_pack_body<4>(bank, spans, x, y, second, escapes DT_DYN_PASS);
+}
+
+extern "C" __global__ void expert_eight(
+  const unsigned char* bank, const int* spans, const float* x, float* y, int second, const unsigned char* escapes DT_DYN_ARGS) {
+  expert_pack_body<8>(bank, spans, x, y, second, escapes DT_DYN_PASS);
+}
+
+extern "C" __global__ void expert_sixteen(
+  const unsigned char* bank, const int* spans, const float* x, float* y, int second, const unsigned char* escapes DT_DYN_ARGS) {
+  expert_pack_body<16>(bank, spans, x, y, second, escapes DT_DYN_PASS);
+}
+
 
 // Tiled Flash prompt convolution. Read four BF16 samples directly, without a
 // [tokens, channels, 4] FP32 product tensor or an expanded FP32 input copy.

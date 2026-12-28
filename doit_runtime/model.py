@@ -34,9 +34,14 @@ def project(x, w, key):
     return F.linear(x.to(BF), w[key + ".weight"])
 
 
-def dense(x, w, key):
-    a = project(x, w, key + ".w1").float()
-    return project((16 * torch.tanh(a / 16).relu()).square(), w, key + ".w2").float()
+def dense(x, w, key, kernel=None):
+    a = project(x, w, key + ".w1")
+    if kernel is not None and len(x) > 4:
+        b = kernel.dense_act(a)
+    else:
+        af = a.float()
+        b = (16 * torch.tanh(af / 16).relu()).square().to(BF)
+    return project(b, w, key + ".w2").float()
 
 
 def read_streams(r, w, key, normkey):
@@ -63,7 +68,7 @@ def gdp(x, w, prev, checkpoint, kernel=None, cut=None):
     projections, gate = F.linear(x, w["_qkv"]).split((heads * 704, heads * 64), -1)
     prior = prev[0] if prev else projections.new_zeros((3, projections.shape[1]))
     joined = torch.cat((prior, projections))
-    if FLASH and kernel is not None and length >= 128:
+    if kernel is not None and length >= 128:
         mixed = kernel.convolution(joined, w["_conv"])
     else:
         conv = joined.float().unfold(0, 4, 1)
@@ -357,8 +362,23 @@ class Decoder:
             if grouped:
                 pairs = ready()
             else:
-                bank, slots = ready()
-                pairs = self.kernel(bank, slots, latent)
+                bank, slots, spans, dst, src, pack_size = ready()
+                if spans is not None and getattr(self, "calibration", None) is None:
+                    y = self.kernel(
+                        bank,
+                        spans,
+                        latent.index_select(0, src),
+                        grouped=True,
+                        packed_spans=True,
+                        pack_size=pack_size,
+                    )
+                    pairs = torch.empty(
+                        (dst.numel(), latent.shape[-1]), dtype=torch.float32, device=latent.device
+                    )
+                    pairs.index_copy_(0, dst, y)
+                    pairs = pairs.view(-1, 10, latent.shape[-1])
+                else:
+                    pairs = self.kernel(bank, slots, latent)
                 if getattr(self, "calibration", None) is not None and not mtp:
                     self.calibration(layer, latent, ids, probs, self.kernel.last_hidden)
             out = (pairs * probs).sum(1)
@@ -397,9 +417,9 @@ class Decoder:
             if mode in ("E", "-"):
                 x = read_streams(r, w, "ffn_connection.reader", "ffn_norm")
                 if mode == "E":
-                    y = dense(x, w, "shared_experts") + run()
+                    y = dense(x, w, "shared_experts", self.kernel) + run()
                 else:
-                    y = dense(x, w, "ffn.ffn")
+                    y = dense(x, w, "ffn.ffn", self.kernel)
                 r = write_streams(r, w, "ffn_connection", y)
         return read_streams(r, self.w, "wide_residual_readout", "norm"), rollback
 
@@ -414,7 +434,7 @@ class Decoder:
         ff = norm(r, w["ffn_norm.weight"])
         if work is None:
             work = self.plan_moe(ff, w, 0, True)
-        return norm(r + dense(ff, w, "shared_experts") + work(), w["mtp_norm.weight"]), kv
+        return norm(r + dense(ff, w, "shared_experts", self.kernel) + work(), w["mtp_norm.weight"]), kv
 
     def embed(self, ids):
         if FLASH:

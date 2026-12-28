@@ -3,6 +3,7 @@
 from .policy import Residency
 from .budget import allocate, DRAFT, MAIN
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import threading
 import time
 import json
@@ -83,6 +84,8 @@ class ExpertCache:
         self.direct.clear()
         if hasattr(self, "transfer_ring"):
             del self.transfer_ring
+        if hasattr(self, "packed_transfer"):
+            del self.packed_transfer
         self.banks.clear()
         self.tables.clear()
         self.ram.clear()
@@ -93,6 +96,8 @@ class ExpertCache:
         self.bank_sizes.clear()
         if hasattr(self, "transfer_ring"):
             del self.transfer_ring
+        if hasattr(self, "packed_transfer"):
+            del self.packed_transfer
         self.banks.clear()
         self.tables.clear()
         self.ram.clear()
@@ -110,7 +115,7 @@ class ExpertCache:
         torch.cuda.empty_cache()
         free, total = headroom(self.stats)
         avail = psutil.virtual_memory().available
-        reserve = (4.7 if vision else 6.3) * GIB
+        reserve = (4.7 if vision else 4.2) * GIB
         budget = min(free - reserve, avail - 6 * GIB)
         unit = sum(self.stride(k[1]) for k in keys)
         if mtp and self.auto and self.policy == "adaptive":
@@ -394,6 +399,10 @@ class ExpertCache:
         # Separate VM regions can be returned immediately when vision or KV pages grow.
         return torch.frombuffer(mmap.mmap(-1, size), dtype=torch.uint8)
 
+    @staticmethod
+    def _copy_host(dst, src):
+        ctypes.memmove(dst.data_ptr(), src.data_ptr(), src.numel())
+
     def restore_capacity(self, mtp, vision):
         hist = json.loads(Path(__file__).with_name("warm.json").read_text())
         keys = [(layer, False) for layer in LAYERS] + ([(0, True)] if mtp else [])
@@ -547,7 +556,7 @@ class ExpertCache:
             # A numerically ordered complete bank needs neither a CPU lookup nor eviction.
             self.record_routes(mtp, ids.numel(), ids.numel(), 0, 0)
             indices = ids.flatten().to(torch.int32)
-            return lambda: (bank, indices)
+            return lambda: (bank, indices, None, None, None, 0)
         ids = ids.flatten().tolist()
         if len(ids) > self.ring[0].shape[0]:
             raise ValueError("Prefill chunk exceeds transfer buffer")
@@ -559,10 +568,35 @@ class ExpertCache:
         rows, missing, hits = lru.reserve(ids, self.policy)
         if missing:
             self.stats["cached_bytes"] = sum(len(t) * self.stride(k[1]) for k, t in self.tables.items())
-        indices = torch.tensor(rows, dtype=torch.int32, device="cuda")
+        indices = torch.tensor(rows, dtype=torch.int32, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
+        grouped_rows = {}
+        for pos, row in enumerate(rows):
+            grouped_rows.setdefault(row, []).append(pos)
+        peak = max((len(p) for p in grouped_rows.values()), default=0)
+        pack_size = 4 if peak <= 4 else 8 if peak <= 8 else 16
+        positions = []
+        sources = []
+        spans = []
+        for row, poslist in grouped_rows.items():
+            start = len(positions)
+            positions.extend(poslist)
+            sources.extend(p // 10 for p in poslist)
+            for j in range(start, len(positions), pack_size):
+                spans.append((row, j, min(pack_size, len(positions) - j)))
+        span_tensor = torch.tensor(spans, dtype=torch.int32, pin_memory=True).to(
+            "cuda", non_blocking=True
+        ).view(-1, 3)
+        dst = torch.tensor(positions, dtype=torch.int64, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
+        src = torch.tensor(sources, dtype=torch.int64, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
         if not missing:
             self.record_routes(mtp, len(ids), hits, 0, 0)
-            return lambda: (bank, indices)
+            return lambda: (bank, indices, span_tensor, dst, src, pack_size)
         ring_id = self.turn % len(self.ring)
         self.turn += 1
         stage = self.stage(self.ring[ring_id], mtp)
@@ -651,6 +685,6 @@ class ExpertCache:
                 if missing:
                     self.events[ring_id] = torch.cuda.current_stream().record_event()
             self.stats["host_wait_s"] += time.perf_counter() - wait
-            return bank, indices
+            return bank, indices, span_tensor, dst, src, pack_size
 
         return ready

@@ -116,6 +116,11 @@ class Wave32:
         )
         self.gdp_fn = P()
         self.conv_fn = P()
+        self.dense_act_fn = P()
+        check(
+            hip.hipModuleGetFunction(c.byref(self.dense_act_fn), self.module, b"dense_act"),
+            "dense_act",
+        )
         check(
             hip.hipModuleGetFunction(c.byref(self.conv_fn), self.module, b"causal_four_silu"),
             "causal_four_silu",
@@ -129,12 +134,16 @@ class Wave32:
                 hip.hipModuleGetFunction(c.byref(fn), self.module, f"flash_{kv_bits}".encode()), "flash"
             )
             self.flash_fns[kv_bits] = fn
-        self.four_fn = P()
-        check(
-            hip.hipModuleGetFunction(c.byref(self.four_fn), self.module, b"expert_four"), "expert_four"
-        )
+        self.packed_fns = {}
+        for name, pack in (
+            (b"expert_four", 4), (b"expert_eight", 8), (b"expert_sixteen", 16),
+        ):
+            fn = P()
+            check(hip.hipModuleGetFunction(c.byref(fn), self.module, name), name.decode())
+            self.packed_fns[pack] = fn
+        self.four_fn = self.packed_fns[4]
         check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
-        self.expert_fns = {STRIDE: (self.fn, self.four_fn)}
+        self.expert_fns = {STRIDE: (self.fn, dict(self.packed_fns))}
         self.dynamic_layouts = False
         self.current_layout = None
         self.layouts_by_layer = {}
@@ -177,12 +186,22 @@ class Wave32:
             _, self.quant_module = compile_hip(
                 book + Path(__file__).with_name("mxfp4.hip").read_bytes(), [*defines, *extra]
             )
-            kernels = (P(), P())
-            for ptr, name in zip(kernels, (b"expert_linear", b"expert_four")):
+            linear_fn = P()
+            check(
+                hip.hipModuleGetFunction(c.byref(linear_fn), self.quant_module, b"expert_linear"),
+                "quantized expert",
+            )
+            packed = {}
+            for name, pack in (
+                (b"expert_four", 4), (b"expert_eight", 8), (b"expert_sixteen", 16),
+            ):
+                fn = P()
                 check(
-                    hip.hipModuleGetFunction(c.byref(ptr), self.quant_module, name), "quantized expert"
+                    hip.hipModuleGetFunction(c.byref(fn), self.quant_module, name),
+                    "quantized expert",
                 )
-            self.expert_fns[self._main_stride] = kernels
+                packed[pack] = fn
+            self.expert_fns[self._main_stride] = (linear_fn, packed)
 
     def pack_kv(self, k, v, bits):
         from .kv import width
@@ -363,13 +382,36 @@ class Wave32:
         if self.dynamic_layouts and layer in self.layouts_by_layer:
             self.current_layout = self.layouts_by_layer[layer]
 
-    def __call__(self, bank, slots, x, grouped=False, packed_spans=False):
+    def dense_act(self, a):
+        if (
+            a.ndim != 2
+            or a.dtype != torch.bfloat16
+            or not a.is_cuda
+            or not a.is_contiguous()
+        ):
+            raise ValueError("Invalid dense activation input")
+        out = torch.empty_like(a)
+        total = a.numel()
+        params = [P(a.data_ptr()), P(out.data_ptr()), c.c_longlong(total)]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.dense_act_fn, (total + 255) // 256, 1, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "dense_act",
+        )
+        return out
+
+    def __call__(self, bank, slots, x, grouped=False, packed_spans=False, pack_size=4):
         x = x.float().contiguous()
         count = len(x) if packed_spans else slots.numel()
         if packed_spans and (
             not grouped or slots.ndim != 2 or slots.shape[1] != 3 or not 0 < len(slots) <= count
         ):
             raise ValueError("Invalid prompt spans")
+        if packed_spans and pack_size not in (4, 8, 16):
+            raise ValueError("Unsupported route pack")
         if (
             x.shape != (count if grouped else count // 10, self._latent)
             or (not grouped and count % 10)
@@ -382,17 +424,20 @@ class Wave32:
         ):
             raise ValueError("Invalid expert kernel inputs")
         stream = P(torch.cuda.current_stream().cuda_stream)
+        linear_fn, packed_fns = self.expert_fns[bank.shape[1]]
         for second, width in enumerate((self._hidden, self._latent)):
             y = torch.empty((count, width), device="cuda", dtype=torch.float32)
             mode = second if packed_spans else second + 2 * int(grouped)
-            params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [I(mode),P(self.escapes.data_ptr() if self.escapes is not None else 0)]
+            params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [
+                I(mode), P(self.escapes.data_ptr() if self.escapes is not None else 0)
+            ]
             if self.dynamic_layouts and bank.shape[1] == self._main_stride:
                 b1, b2, off1, off2 = self.current_layout
                 params += [I(b1), I(b2), I(off1), I(off2)]
             ptrs = (P * len(params))(*(c.addressof(p) for p in params))
             check(
                 self.hip.hipModuleLaunchKernel(
-                    self.expert_fns[bank.shape[1]][int(packed_spans)],
+                    packed_fns[pack_size] if packed_spans else linear_fn,
                     width // 8,
                     len(slots) if packed_spans else count,
                     1,

@@ -5,6 +5,42 @@ import torch
 from doit_dt.format import STRIDE, slot_of, FLASH
 
 
+class PackedTransferRing:
+    """Host staging rings and two device banks overlap I/O, DMA and compute."""
+
+    def __init__(self, cache, width):
+        self.cache = cache
+        self.width = width
+        self.host = cache.ring
+        self.transfer = torch.cuda.Stream()
+        self.scratch = [
+            torch.empty((width, STRIDE), device="cuda", dtype=torch.uint8) for _ in range(2)
+        ]
+        self.release = [None] * len(self.host)
+        self.consumed = [None, None]
+        self.cursor = 0
+
+    def acquire(self, i):
+        for event in (self.release[i], self.cache.events[i]):
+            if event is not None:
+                event.synchronize()
+        self.release[i] = None
+        self.cache.events[i] = None
+
+    def copy(self, i, count, mtp):
+        dev = self.cursor % 2
+        self.cursor += 1
+        bank = self.cache.stage(self.scratch[dev], mtp)
+        host = self.cache.stage(self.host[i], mtp)
+        with torch.cuda.stream(self.transfer):
+            if self.consumed[dev] is not None:
+                self.transfer.wait_event(self.consumed[dev])
+            bank[:count].copy_(host[:count], non_blocking=True)
+            event = self.transfer.record_event()
+            self.release[i] = event
+        return dev, bank, event
+
+
 def group_plan(cache, layer, ids, mtp, latent, kernel):
     if FLASH and (layer, mtp) not in cache.direct:
         from .flash_stream import stream
@@ -34,30 +70,24 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     values = latent.float().contiguous()
     result = values.new_empty((n, values.shape[-1]))
     width = min(96, len(cache.ring[0]))
-    if (cold or ram) and not hasattr(cache, "scratch"):
-        cache.scratch = torch.empty((width, STRIDE), device="cuda", dtype=torch.uint8)
     # Begin SSD traffic first, with the hot rows already available for GPU execution.
     groups = [cold[i : i + width] for i in range(0, len(cold), width)] + [
         ram[i : i + width] for i in range(0, len(ram), width)
     ]
+    if groups and not hasattr(cache, "packed_transfer"):
+        cache.packed_transfer = PackedTransferRing(cache, width)
+    transfer = getattr(cache, "packed_transfer", None)
 
-    def submit(batch):
-        ring = cache.turn % 2
-        cache.turn += 1
+    def submit(batch, ring):
+        transfer.acquire(ring)
         stage = cache.stage(cache.ring[ring], mtp)[: len(batch)]
-        if cache.events[ring] is not None:
-            cache.events[ring].synchronize()
         jobs = []
         i = 0
         while i < len(batch):
             slot = slot_of(layer, batch[i], mtp)
             j = i + 1
             if slot in cache.ram:
-                jobs.append(
-                    cache.pool.submit(
-                        stage[i].numpy().__setitem__, slice(None), cache.ram[slot].numpy()
-                    )
-                )
+                jobs.append(cache.pool.submit(cache._copy_host, stage[i], cache.ram[slot]))
             else:
                 while j < len(batch) and batch[j] == batch[j - 1] + 1 and j - i < 4:
                     j += 1
@@ -70,39 +100,73 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
         if not group:
             return
         positions = []
+        sources = []
         slots = []
-        pack = sum(len(pairs[i]) for i in group) >= 3 * len(group)
+        routes = sum(len(pairs[i]) for i in group)
+        preferred = getattr(cache, "pack_size", 4 if FLASH else 16)
+        if preferred >= 16 and routes >= 12 * len(group):
+            pack_size = 16
+        elif preferred >= 8 and routes >= 5 * len(group):
+            pack_size = 8
+        elif routes >= 3 * len(group):
+            pack_size = 4
+        else:
+            pack_size = 0
+        pack = bool(pack_size)
         for s, i in enumerate(group):
             start = len(positions)
             positions.extend(pairs[i])
+            sources.extend(p // 10 for p in pairs[i])
             row = rows[i] if hot else s
             if pack:
                 slots.extend(
-                    (row, j, min(4, len(positions) - j)) for j in range(start, len(positions), 4)
+                    (row, j, min(pack_size, len(positions) - j))
+                    for j in range(start, len(positions), pack_size)
                 )
             else:
                 slots.extend([row] * len(pairs[i]))
-        dst = torch.tensor(positions, dtype=torch.int64, device="cuda")
-        idx = torch.tensor(slots, dtype=torch.int32, device="cuda")
-        out = kernel(bank, idx, values.index_select(0, dst // 10), grouped=True, packed_spans=pack)
+        dst = torch.tensor(positions, dtype=torch.int64, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
+        idx = torch.tensor(slots, dtype=torch.int32, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
+        src = torch.tensor(sources, dtype=torch.int64, pin_memory=True).to(
+            "cuda", non_blocking=True
+        )
+        out = kernel(
+            bank,
+            idx,
+            values.index_select(0, src),
+            grouped=True,
+            packed_spans=pack,
+            pack_size=pack_size or 4,
+        )
         result.index_copy_(0, dst, out)
 
-    # Start both pinned buffers as soon as routing is known. Staging and the
-    # main attention path are independent until the routed outputs are required.
-    pending = [submit(group) for group in groups[:2]]
+    # Start all available staging buffers as soon as routing is known. Staging
+    # and the main attention path are independent until routed outputs are needed.
+    prefetch = min(len(cache.ring), getattr(cache, "prefetch", 2))
+    pending = {
+        j: submit(groups[j], j % len(cache.ring))
+        for j in range(min(prefetch, len(groups)))
+    }
+    stats["scratch_groups"] += len(groups)
 
     def run():
         apply(cache.banks[key], local, True)
+        compute = torch.cuda.current_stream()
         for j, batch in enumerate(groups):
-            ring, stage, jobs = pending[j]
+            ring, stage, jobs = pending.pop(j)
             for future in jobs:
                 future.result()
-            scratch = cache.stage(cache.scratch, mtp)
-            scratch[: len(batch)].copy_(stage, non_blocking=True)
-            cache.events[ring] = torch.cuda.current_stream().record_event()
+            dev, scratch, event = transfer.copy(ring, len(batch), mtp)
+            compute.wait_event(event)
             apply(scratch, batch, False)
-            if j + 2 < len(groups):
-                pending.append(submit(groups[j + 2]))
+            transfer.consumed[dev] = compute.record_event()
+            if j + prefetch < len(groups):
+                nxt = j + prefetch
+                pending[nxt] = submit(groups[nxt], nxt % len(cache.ring))
         return result.view(-1, 10, values.shape[-1])
 
     return run
