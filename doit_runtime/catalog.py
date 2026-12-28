@@ -34,13 +34,14 @@ def inspect_set(folder, model, expert_dir=None):
     )
     model_key = hashlib.sha256((manifest["id"] + "@" + manifest["sha"]).encode()).digest()[:16]
     for i, role in enumerate(("core", "experts", "vision"), 1):
-        profile = f"nano-q{q}-v1" if q and role == "experts" else prefix + "-native-v1"
-        expected = model_key + hashlib.sha256(model_key + profile.encode()).digest()[:16]
         path = (expert_dir if role == "experts" and expert_dir else folder) / (
             prefix + "-" + role + ".dt"
         )
         with path.open("rb") as fp:
             b = fp.read(4096)
+            version=2 if q and int.from_bytes(b[14:16],"little")==20+int(q) else 1
+            profile=f"nano-q{q}-v{version}" if q and role=="experts" else prefix+"-native-v1"
+            expected=model_key+hashlib.sha256(model_key+profile.encode()).digest()[:16]
             if (
                 len(b) != 4096
                 or b[:8] != b"DOITDT\0\0"

@@ -19,6 +19,8 @@ INCLUDE = (
     "doit_dt/*.py",
     "doit_dt/nano_source.json",
     "doit_dt/nano_books.json",
+    "doit_dt/nano_vectors.json",
+    "doit_dt/nano_pq_books.json",
     "reports/nano-q*.json",
     "doit_dt/flash_source.json",
     "reports/flash-native.json",

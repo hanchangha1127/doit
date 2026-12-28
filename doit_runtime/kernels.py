@@ -73,19 +73,26 @@ def compile_hip(src, defines=()):
 
 
 class Wave32:
-    def __init__(self, bits=None):
+    def __init__(self, bits=None, version=1, escapes=b"", layout=None):
         # The worker selects its DT profile before constructing the kernels.
         # W1 and W2 row counts are the two output widths in the packed record.
-        from doit_dt.format import COMPONENTS, FLASH, STRIDE, record_bytes, palettes
+        from doit_dt.format import COMPONENTS, FLASH, STRIDE, record_bytes, palettes, pq_books, pq_layout, SCALE_ESCAPES
         from doit_dt import _quant_bits
 
         bits = _quant_bits if bits is None else bits
-        self._main_stride = record_bytes(bits)
+        self.layout = pq_layout(bits, layout) if bits and version == 2 else ()
+        self._main_stride = record_bytes(bits, version, self.layout or None)
+        self.escapes = None
+        if version == 2:
+            if not bits or len(escapes) != SCALE_ESCAPES:
+                raise ValueError("Missing compact scale stream")
+            self.escapes = torch.frombuffer(escapes, dtype=torch.uint8).cuda()
 
         self._hidden = COMPONENTS[0][1][0]
         self._latent = COMPONENTS[2][1][0]
         self._stride = STRIDE
         self._gdp_heads = 40 if FLASH else 24
+        self.last_hidden = None
         self._mqa_heads = 32 if FLASH else 16
 
         src = b"\n".join(
@@ -128,12 +135,47 @@ class Wave32:
         )
         check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
         self.expert_fns = {STRIDE: (self.fn, self.four_fn)}
+        self.dynamic_layouts = False
+        self.current_layout = None
+        self.layouts_by_layer = {}
         if bits:
-            values = ",".join(f"{v:.6f}f" for row in palettes(bits) for v in row)
+            extra = [f"-DDT_BITS={bits}".encode(), f"-DDT_ESCAPES={SCALE_ESCAPES}".encode()]
+            if version == 2:
+                books = pq_books()
+                per_layer = isinstance(self.layout[0], (list, tuple))
+                self.dynamic_layouts = per_layer
+                if per_layer:
+                    from doit_dt.format import LAYERS
+                    b1s = sorted({p[0] for p in self.layout})
+                    b2s = sorted({p[1] for p in self.layout})
+                    offsets = {}
+                    cursor = 0
+                    values_list = []
+                    for proj, bs in enumerate((b1s, b2s)):
+                        for b in bs:
+                            offsets[(proj, b)] = cursor
+                            rows = books[str(proj)][str(b)]
+                            values_list += [f"{v:.10e}f" for row in rows for v in row]
+                            cursor += len(rows) * 4
+                    values = ",".join(values_list)
+                    for l, p in zip(LAYERS, self.layout):
+                        self.layouts_by_layer[l] = (p[0], p[1], offsets[(0, p[0])], offsets[(1, p[1])])
+                    self.current_layout = self.layouts_by_layer[LAYERS[0]]
+                    extra += [b"-DDT_PQ=1", b"-DDT_DYNAMIC=1", b"-DDT_B1=0", b"-DDT_B2=0", b"-DDT_BOOK2=0"]
+                else:
+                    b1, b2 = self.layout
+                    values = ",".join(
+                        f"{v:.10e}f"
+                        for proj, b in enumerate(self.layout)
+                        for row in books[str(proj)][str(b)]
+                        for v in row
+                    )
+                    extra += [b"-DDT_PQ=1", f"-DDT_B1={b1}".encode(), f"-DDT_B2={b2}".encode(), f"-DDT_BOOK2={(1 << b1) * 4}".encode()]
+            else:
+                values = ",".join(f"{v:.6f}f" for row in palettes(bits) for v in row)
             book = ("__device__ __constant__ float dt_book[] = {" + values + "};\n").encode()
             _, self.quant_module = compile_hip(
-                book + Path(__file__).with_name("mxfp4.hip").read_bytes(),
-                [*defines, f"-DDT_BITS={bits}".encode()],
+                book + Path(__file__).with_name("mxfp4.hip").read_bytes(), [*defines, *extra]
             )
             kernels = (P(), P())
             for ptr, name in zip(kernels, (b"expert_linear", b"expert_four")):
@@ -317,6 +359,10 @@ class Wave32:
         )
         return y, out
 
+    def set_layer(self, layer):
+        if self.dynamic_layouts and layer in self.layouts_by_layer:
+            self.current_layout = self.layouts_by_layer[layer]
+
     def __call__(self, bank, slots, x, grouped=False, packed_spans=False):
         x = x.float().contiguous()
         count = len(x) if packed_spans else slots.numel()
@@ -339,7 +385,10 @@ class Wave32:
         for second, width in enumerate((self._hidden, self._latent)):
             y = torch.empty((count, width), device="cuda", dtype=torch.float32)
             mode = second if packed_spans else second + 2 * int(grouped)
-            params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [I(mode)]
+            params = [P(t.data_ptr()) for t in (bank, slots, x, y)] + [I(mode),P(self.escapes.data_ptr() if self.escapes is not None else 0)]
+            if self.dynamic_layouts and bank.shape[1] == self._main_stride:
+                b1, b2, off1, off2 = self.current_layout
+                params += [I(b1), I(b2), I(off1), I(off2)]
             ptrs = (P * len(params))(*(c.addressof(p) for p in params))
             check(
                 self.hip.hipModuleLaunchKernel(
@@ -357,5 +406,7 @@ class Wave32:
                 ),
                 "expert_linear",
             )
+            if second == 0:
+                self.last_hidden = y
             x = y
         return y if grouped else y.view(-1, 10, self._latent)

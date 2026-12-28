@@ -18,7 +18,7 @@ CASES = [
 ]
 
 
-def run(bits, folder, slots):
+def run(bits, folder, slots, compare_dir=None):
     doit_dt._quant_bits = bits
     from doit_runtime.engine import Engine
     from doit_runtime.generate import generate, prepare
@@ -78,6 +78,10 @@ def run(bits, folder, slots):
             results.append(result)
             print(json.dumps(result, ensure_ascii=False), flush=True)
         require(checked == {16, 8, 4}, "Not all draft layouts exercised")
+        if compare_dir:
+            from bench_quant import compare
+
+            compare(model, bits, compare_dir)
         return {
             "bits": bits,
             "draft_kv_checked": sorted(checked),
@@ -94,12 +98,13 @@ if __name__ == "__main__":
     ap.add_argument("--model-dir", type=Path)
     ap.add_argument("--slots", type=int, default=0)
     ap.add_argument("--report", type=Path)
+    ap.add_argument("--compare-dir", type=Path)
     args = ap.parse_args()
     base = Path(__file__).resolve().parent.parent
     folder = args.model_dir or base / (
         "NemoChonk-Nano-95B-A7B-Preview-DT-" + (f"Q{args.bits}" if args.bits else "Native")
     )
-    report = run(args.bits, folder, args.slots)
+    report = run(args.bits, folder, args.slots, args.compare_dir)
     if args.report:
         with args.report.open("x", encoding="utf8") as fp:
             json.dump(report, fp, ensure_ascii=False, indent=2)

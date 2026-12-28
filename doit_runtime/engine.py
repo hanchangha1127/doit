@@ -7,7 +7,6 @@ import torch
 from .memory import headroom
 from .model import Decoder
 from doit_dt.format import FLASH, BASE, filename
-from .cache import MAIN_STRIDE
 
 
 class Engine:
@@ -32,10 +31,10 @@ class Engine:
         start = time.perf_counter()
         torch.set_num_threads(max(1, min(6, psutil.cpu_count(logical=False) or 4)))
         print("Loading " + BASE["architecture"] + " core and compiling GPU kernels...", flush=True)
-        self.stats["expert_stride"] = MAIN_STRIDE
         print(f"Expert source: {self.expert_dir / filename('experts')}", flush=True)
         self.stats["expert_drive"] = self.expert_dir.anchor.rstrip("/\\") or "/"
         model = Decoder(self.folder, self.stats, self.slots or 128, expert_dir=self.expert_dir)
+        self.stats["expert_stride"]=model.cache.main_stride
         model.tile = min(2048, self.tile) if FLASH else self.tile
         try:
             model.options(

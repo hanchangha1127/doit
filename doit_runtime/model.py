@@ -225,7 +225,6 @@ class Decoder:
         if not (torch.cuda.is_available() and torch.version.hip):
             raise RuntimeError("An AMD ROCm-enabled PyTorch build is required")
         self.stats["gpu"] = torch.cuda.get_device_name(0)
-        self.kernel = Wave32()
         with Part(folder, "core") as part:
             self.core_digest = part.payload_hash.hex()
             with tempfile.TemporaryDirectory(prefix="doit-") as temp:
@@ -263,6 +262,12 @@ class Decoder:
                         del self.w[key]
             self.blocks.append((i, kind, mode, w))
         self.cache = ExpertCache(expert_dir or folder, stats, capacity)
+        try:
+            part=self.cache.part
+            self.kernel=Wave32(part.bits, part.version, part.scale_escapes(), getattr(part, "layout", ()) or None)
+        except BaseException:
+            self.cache.close()
+            raise
         if expert_dir and Path(expert_dir).resolve() != self.folder.resolve():
             with Part(self.folder, "experts", self.cache.part.bits) as original:
                 if self.cache.part.prefix != original.prefix:
@@ -332,6 +337,8 @@ class Decoder:
         probs = scores.gather(1, ids)
         probs = (3.16 * probs / probs.sum(-1, keepdim=True)).unsqueeze(-1)
         latent = project(x, w, "routed_expert_down_proj")
+        if not mtp:
+            self.kernel.set_layer(layer)
         key = (layer, mtp)
         capacity = self.cache.bank_sizes.get(key, self.cache.capacity)
         grouped = (FLASH and key not in self.cache.direct) or ids.numel() > min(
@@ -352,6 +359,8 @@ class Decoder:
             else:
                 bank, slots = ready()
                 pairs = self.kernel(bank, slots, latent)
+                if getattr(self, "calibration", None) is not None and not mtp:
+                    self.calibration(layer, latent, ids, probs, self.kernel.last_hidden)
             out = (pairs * probs).sum(1)
             out = norm(out, w["routed_expert_norm.weight"])
             return project(out, w, "routed_expert_up_proj").float()

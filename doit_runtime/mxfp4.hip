@@ -10,16 +10,98 @@ __device__ __constant__ float decode4[16] = {
 };
 // Each lane decodes eight weights into registers. Q indices and palette
 // selectors are independent streams. Row widths are multiples of 32.
+#ifndef DT_B1
+#define DT_B1 0
+#define DT_B2 0
+#define DT_BOOK2 0
+#endif
+#if DT_DYNAMIC
+#define DT_DYN_ARGS , int b1, int b2, int off1, int off2
+#define DT_DYN_PASS , b1, b2, off1, off2
+#else
+#define DT_DYN_ARGS
+#define DT_DYN_PASS , 0, 0, 0, 0
+#endif
+
 #if DT_BITS
 constexpr int N = DT_HIDDEN * DT_LATENT;
 constexpr int C = N * DT_BITS / 8, G = 2 << DT_BITS;
+#if DT_PQ
+constexpr int HALF1 = N/8 + DT_B1*N/32 + N*3/256;
+constexpr int HALF2 = N/8 + DT_B2*N/32 + N*3/256;
+constexpr int Q_HALF = HALF1;
+#else
 constexpr int Q_HALF = C + N / (2*G) + N / 32 + (DT_BITS==1 ? 3*N/64 : 0);
+#endif
 #else
 constexpr int Q_HALF = DT_HALF;
 #endif
 
-__device__ __forceinline__ void load8(const unsigned char *rec, int unit, float *w) {
-#if DT_BITS
+__device__ __forceinline__ int read_scale(const unsigned char *rec, int idx, const unsigned char *escapes, int half) {
+#if DT_PQ
+    const unsigned char *sc = rec+half-N*3/256;
+#elif DT_COMPACT
+    const unsigned char *sc = rec+Q_HALF-N*3/256;
+#else
+    return rec[Q_HALF-DT_HIDDEN*DT_LATENT/32+idx];
+#endif
+#if DT_PQ || DT_COMPACT
+    unsigned long long word=((const unsigned long long*)sc)[idx/32];
+    unsigned shift=(idx%32)*2, code=(word>>shift)&3;
+    if(code!=3) return 119+code;
+    unsigned long long mask=word & (word>>1) & 0x5555555555555555ull;
+    unsigned rank=__popcll(mask & ((1ull<<shift)-1));
+    unsigned base=((const unsigned*)(sc+N/128))[idx/32];
+    return base<DT_ESCAPES && rank<DT_ESCAPES-base ? escapes[base+rank] : 0;
+#endif
+}
+
+__device__ __forceinline__ void load8(const unsigned char *rec, int unit, int e, int second, float *w, int b1, int b2, int off1, int off2) {
+#if DT_PQ
+#if DT_DYNAMIC
+  const int b = second ? b2 : b1;
+  const float *book = dt_book + (second ? off2 : off1);
+#else
+  const int b = second ? DT_B2 : DT_B1;
+  const float *book = dt_book + (second ? DT_BOOK2 : 0);
+#endif
+  unsigned id0=0, id1=0;
+  if (b) {
+      const unsigned char *idx = rec + N/8;
+      const unsigned bit = unit * (2*b);
+      const unsigned word = *(const unsigned*)(idx + (bit >> 3));
+      const unsigned val = word >> (bit & 7);
+      const unsigned mask = (1u << b) - 1;
+      id0 = val & mask;
+      id1 = (val >> b) & mask;
+  }
+  const unsigned signs = rec[unit];
+  #pragma unroll
+  for (int t=0; t<4; ++t) {
+      float m = book[4*id0+t];
+      w[t] = (signs >> t) & 1 ? -m : m;
+  }
+  #pragma unroll
+  for (int t=0; t<4; ++t) {
+      float m = book[4*id1+t];
+      w[t+4] = (signs >> (t+4)) & 1 ? -m : m;
+  }
+#elif DT_COMPACT && DT_BITS==1
+  const unsigned signs=rec[unit];
+  unsigned id=rec[N/8+unit];
+  #if DT_VECTOR_BITS==9
+  id |= ((rec[N/4+unit/8]>>(unit%8))&1)<<8;
+  #elif DT_VECTOR_BITS==10
+  id |= ((rec[N/4+unit/4]>>((unit%4)*2))&3)<<8;
+  #endif
+  unsigned cls=e<120 ? 0 : (e==120 ? 1 : 2);
+  unsigned start=((cls<<DT_VECTOR_BITS)+id)*8;
+  #pragma unroll
+  for(int t=0;t<8;t++){
+      float m=dt_book[start+t];
+      w[t]=(signs>>t)&1 ? -m : m;
+  }
+#elif DT_BITS
   const unsigned char *p = rec + unit*DT_BITS;
   unsigned codes = 0;
   #pragma unroll
@@ -49,26 +131,35 @@ __device__ __forceinline__ void load8(const unsigned char *rec, int unit, float 
 }
 
 extern "C" __global__ void expert_linear(
-  const unsigned char* bank, const int* slots, const float* x, float* y, int mode) {
+  const unsigned char* bank, const int* slots, const float* x, float* y, int mode, const unsigned char* escapes DT_DYN_ARGS) {
   const int second = mode & 1;
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x % 32;
   const int pair = blockIdx.y;
   const int k = second ? DT_HIDDEN : DT_LATENT;
   const int width = second ? DT_LATENT : DT_HIDDEN;
+#if DT_PQ && DT_DYNAMIC
+  const int h1 = N/8 + b1*N/32 + N*3/256, h2 = N/8 + b2*N/32 + N*3/256;
+  const int half = second ? h2 : h1;
+  const unsigned char* rec = bank + (long long)slots[pair]*(h1+h2) + (second ? h1 : 0);
+#elif DT_PQ
+  const int half = second ? HALF2 : HALF1;
+  const unsigned char* rec = bank + (long long)slots[pair]*(HALF1+HALF2) + (second ? HALF1 : 0);
+#else
   const unsigned char* rec = bank + (long long)slots[pair]*(2*Q_HALF) + (second ? Q_HALF : 0);
-  const unsigned char* sc = rec + Q_HALF - DT_HIDDEN*DT_LATENT/32 + row*(k/32);
+  const int half = Q_HALF;
+#endif
   const float* v = x + (mode ? pair : pair/10)*k;
   float sum = 0;
   for (int j=lane; j<k/8; j+=32) {
     float w[8];
-    load8(rec, row*(k/8)+j, w);
+    int e=read_scale(rec,row*(k/32)+j/4,escapes,half);
+    load8(rec, row*(k/8)+j, e, second, w DT_DYN_PASS);
     float local = 0;
     #pragma unroll
     for(int t=0;t<8;t++) {
       local = __builtin_fmaf(v[j*8+t], w[t], local);
     }
-    int e = sc[j/4];
     float scale = e ? __uint_as_float((unsigned)e << 23) : 0x1.0p-127f;
     sum = __builtin_fmaf(local, scale, sum);
   }
@@ -86,19 +177,29 @@ extern "C" __global__ void expert_linear(
 // Grouped prompt path. One wave reads one packed weight row and reuses
 // each decoded group for up to four adjacent routes to the same expert.
 extern "C" __global__ void expert_four(
-  const unsigned char* bank, const int* spans, const float* x, float* y, int second) {
+  const unsigned char* bank, const int* spans, const float* x, float* y, int second, const unsigned char* escapes DT_DYN_ARGS) {
   int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   int lane = threadIdx.x % 32;
   const int* span = spans + blockIdx.y*3;
   int start=span[1], count=span[2];
   const int k = second ? DT_HIDDEN : DT_LATENT;
   const int width = second ? DT_LATENT : DT_HIDDEN;
+#if DT_PQ && DT_DYNAMIC
+  const int h1 = N/8 + b1*N/32 + N*3/256, h2 = N/8 + b2*N/32 + N*3/256;
+  const int half = second ? h2 : h1;
+  const unsigned char* rec = bank + (long long)span[0]*(h1+h2) + (second ? h1 : 0);
+#elif DT_PQ
+  const int half = second ? HALF2 : HALF1;
+  const unsigned char* rec = bank + (long long)span[0]*(HALF1+HALF2) + (second ? HALF1 : 0);
+#else
   const unsigned char* rec = bank + (long long)span[0]*(2*Q_HALF) + (second ? Q_HALF : 0);
-  const unsigned char* sc = rec + Q_HALF - DT_HIDDEN*DT_LATENT/32 + row*(k/32);
+  const int half = Q_HALF;
+#endif
   float sums[4]={0,0,0,0};
   for(int j=lane; j<k/8; j+=32){
     float w[8];
-    load8(rec, row*(k/8)+j, w);
+    int e=read_scale(rec,row*(k/32)+j/4,escapes,half);
+    load8(rec, row*(k/8)+j, e, second, w DT_DYN_PASS);
     float sub[4]={0,0,0,0};
     #pragma unroll
     for(int t=0;t<8;t++){
@@ -108,7 +209,6 @@ extern "C" __global__ void expert_four(
         if(r<count) sub[r]=__builtin_fmaf(x[(start+r)*k+j*8+t],a,sub[r]);
       }
     }
-    int e=sc[j/4];
     float scale=e?__uint_as_float((unsigned)e<<23):0x1.0p-127f;
     #pragma unroll
     for(int r=0;r<4;r++) sums[r]=__builtin_fmaf(sub[r],scale,sums[r]);

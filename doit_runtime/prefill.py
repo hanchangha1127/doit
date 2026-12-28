@@ -3,7 +3,6 @@
 from collections import defaultdict
 import torch
 from doit_dt.format import STRIDE, slot_of, FLASH
-from .cache import staging
 
 
 def group_plan(cache, layer, ids, mtp, latent, kernel):
@@ -45,7 +44,7 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     def submit(batch):
         ring = cache.turn % 2
         cache.turn += 1
-        stage = staging(cache.ring[ring], mtp)[: len(batch)]
+        stage = cache.stage(cache.ring[ring], mtp)[: len(batch)]
         if cache.events[ring] is not None:
             cache.events[ring].synchronize()
         jobs = []
@@ -98,7 +97,7 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
             ring, stage, jobs = pending[j]
             for future in jobs:
                 future.result()
-            scratch = staging(cache.scratch, mtp)
+            scratch = cache.stage(cache.scratch, mtp)
             scratch[: len(batch)].copy_(stage, non_blocking=True)
             cache.events[ring] = torch.cuda.current_stream().record_event()
             apply(scratch, batch, False)

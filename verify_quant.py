@@ -1,10 +1,9 @@
-"""Verify a complete Nano quantization against the shipped native/quantized manifests."""
-
+"""Verify complete Nano PQ v2 sets against Native metadata and release manifests."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
-from doit_dt.format import MAIN_SLOTS, PER_LAYER, SLOTS, STRIDE, record_bytes, require
+from doit_dt.format import MAIN_SLOTS, PER_LAYER, SLOTS, STRIDE, DATA, record_bytes, SCALE_ESCAPES, require
 from doit_dt.reader import Part
 
 ROOT = Path(__file__).resolve().parent
@@ -13,16 +12,16 @@ NATIVE = ROOT.parent / "NemoChonk-Nano-95B-A7B-Preview-DT-Native"
 
 def verify(folder, bits, source=None):
     parent = json.loads((ROOT / "reports/nano-native.json").read_bytes())["files"]
+    folder = Path(folder)
     report = {
-        "profile": f"nano-q{bits}-v1",
+        "profile": f"nano-q{bits}-v2",
         "source_experts_sha256": parent["nano-experts.dt"]["sha256"],
         "main_slots": MAIN_SLOTS,
         "main_bits": bits,
-        "main_record_bytes": record_bytes(bits),
-        "main_bits_including_metadata": record_bytes(bits) * 8 / (2 * 4096 * 768),
         "mtp_slots": PER_LAYER,
         "mtp_format": "MXFP4",
         "mtp_record_bytes": STRIDE,
+        "scale_escape_bytes": SCALE_ESCAPES,
         "files": {},
     }
     for role in ("experts", "core", "vision"):
@@ -30,32 +29,39 @@ def verify(folder, bits, source=None):
             name = part.path.name
             full = hashlib.sha256(part.prefix)
             if role == "experts":
+                size = record_bytes(bits, part.version, part.layout or None)
+                report.update(
+                    profile=part.meta["profile"],
+                    projection_bits=part.meta.get("projection_bits"),
+                    layer_bits=part.meta.get("layer_bits"),
+                    main_record_bytes=size,
+                    main_bits_including_metadata=round((size + SCALE_ESCAPES / MAIN_SLOTS) * 8 / (2 * 4096 * 768), 6),
+                )
+                escapes = part.scale_escapes()
+                part.fp.seek(DATA)
+                report["escape_sha256"] = part.meta["escape_sha256"]
                 tail = hashlib.sha256()
                 payload = hashlib.sha256()
+                expected = None
                 if source:
                     with Part(source, "experts") as p:
                         expected = [p.digest(i) for i in range(MAIN_SLOTS, SLOTS)]
                 for slot in range(SLOTS):
-                    n = STRIDE if slot >= MAIN_SLOTS else record_bytes(bits)
+                    n = STRIDE if slot >= MAIN_SLOTS else size
                     raw = part.fp.read(n)
-                    require(
-                        len(raw) == n and hashlib.sha256(raw).digest() == part.digest(slot),
-                        f"Bad record {slot}",
-                    )
+                    require(len(raw) == n and hashlib.sha256(raw).digest() == part.digest(slot), f"Bad record {slot}")
                     full.update(raw)
                     payload.update(raw)
                     if slot >= MAIN_SLOTS:
-                        if source:
-                            require(
-                                part.digest(slot) == expected[slot - MAIN_SLOTS],
-                                f"Changed draft expert {slot}",
-                            )
+                        if expected is not None:
+                            require(part.digest(slot) == expected[slot - MAIN_SLOTS], f"Changed draft expert {slot}")
                         tail.update(raw)
                     if (slot + 1) % 4096 == 0:
                         print(f"Q{bits}: {slot + 1} records checked", flush=True)
-                require(
-                    payload.digest() == part.payload_hash and not part.fp.read(1), "Invalid payload"
-                )
+                require(part.fp.read(len(escapes)) == escapes and not part.fp.read(1), "Escape stream mismatch")
+                full.update(escapes)
+                payload.update(escapes)
+                require(payload.digest() == part.payload_hash, "Payload hash mismatch")
                 report["mtp_payload_sha256"] = tail.hexdigest()
             else:
                 while block := part.fp.read(8 << 20):
@@ -81,6 +87,6 @@ if __name__ == "__main__":
             json.dump(result, fp, indent=2)
             fp.write("\n")
     else:
-        ref = json.loads((ROOT / f"reports/nano-q{args.bits}.json").read_bytes())
+        ref = json.loads((ROOT / f"reports/nano-q{args.bits}-v2.json").read_bytes())
         require(result == ref, "This set does not match the release manifest")
         print("Matched the release manifest")

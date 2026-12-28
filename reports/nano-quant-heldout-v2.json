@@ -1,0 +1,34 @@
+[
+  {
+    "model": "Native",
+    "tokens": 346,
+    "mean_nll": 1.46608,
+    "perplexity": 4.3322,
+    "native_top1_agreement": 1.0,
+    "native_kl_nats": 0.0
+  },
+  {
+    "model": "Q3",
+    "tokens": 346,
+    "mean_nll": 1.50787,
+    "perplexity": 4.5171,
+    "native_top1_agreement": 0.8584,
+    "native_kl_nats": 0.07212
+  },
+  {
+    "model": "Q2",
+    "tokens": 346,
+    "mean_nll": 1.54704,
+    "perplexity": 4.6975,
+    "native_top1_agreement": 0.8642,
+    "native_kl_nats": 0.11462
+  },
+  {
+    "model": "Q1",
+    "tokens": 346,
+    "mean_nll": 1.58897,
+    "perplexity": 4.8987,
+    "native_top1_agreement": 0.8035,
+    "native_kl_nats": 0.19689
+  }
+]

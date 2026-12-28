@@ -179,9 +179,26 @@ def expert_names(slot):
     return [f"{key}.{layer}.experts.{expert}.{name}" for name, _, _ in COMPONENTS]
 
 
-def quant_profile(bits):
+SCALE_ESCAPES = 36404842  # Fixed by the pinned Nano checkpoint
+SCALE_BYTES = 36864  # 98,304 two-bit codes and 3,072 little-endian escape cursors per projection
+PQ_LAYOUTS = {1: (6, 2), 2: (7, 3), 3: (8, 4)}  # final per-dim4 selector bits for W1, W2
+
+
+def pq_books():
+    data = json.loads(Path(__file__).with_name("nano_pq_books.json").read_bytes())
+    for proj in ("0", "1"):
+        require(proj in data, "Missing PQ projection")
+        for bits, book in data[proj].items():
+            b = int(bits)
+            require(len(book) == 1 << b and all(len(row) == 4 for row in book), "Invalid PQ book")
+            require(all(math.isfinite(x) and 0 <= x < 10 for row in book for x in row), "Invalid PQ vector")
+    return data
+
+
+def quant_profile(bits, version=1):
+    require(version in (1, 2), "Unsupported quantization version")
     require(not FLASH and type(bits) is int and bits in (1, 2, 3), "Expected Nano Q1, Q2 or Q3")
-    return f"nano-q{bits}-v1"
+    return f"nano-q{bits}-v{version}"
 
 
 def palettes(bits):
@@ -189,36 +206,109 @@ def palettes(bits):
     return json.loads(Path(__file__).with_name("nano_books.json").read_bytes())[str(bits)]
 
 
-def record_bytes(bits=0):
+def pq_layout(bits, layout=None):
+    quant_profile(bits, 2)
+    layout = PQ_LAYOUTS[bits] if layout is None else layout
+    if isinstance(layout, (list, tuple)) and layout and isinstance(layout[0], (list, tuple)):
+        pairs = [tuple(x) for x in layout]
+        require(len(pairs) == len(LAYERS) and all(len(p) == 2 and all(type(b) is int and 0 <= b <= 12 for b in p) for p in pairs), "Invalid per-layer PQ layout")
+        require(len({p[0] + p[1] for p in pairs}) == 1, "Per-layer PQ layouts need a constant record size")
+        return pairs
+    layout = tuple(layout)
+    require(len(layout) == 2 and all(type(b) is int and 0 <= b <= 12 for b in layout), "Invalid PQ layout")
+    return layout
+
+
+def half_bytes(b):
+    n = COMPONENTS[1][2] * 2
+    return n // 8 + b * n // 32 + SCALE_BYTES
+
+
+def record_bytes(bits=0, version=1, layout=None):
     if not bits:
         return STRIDE
-    quant_profile(bits)
+    quant_profile(bits, version)
+    if version == 2:
+        lay = pq_layout(bits, layout)
+        b1, b2 = lay[0] if isinstance(lay[0], (list, tuple)) else lay
+        return half_bytes(b1) + half_bytes(b2)
     n = COMPONENTS[1][2] * 2
     return 2 * (n * bits // 8 + n // (4 << bits) + (3 * n // 64 if bits == 1 else 0) + n // 32)
 
 
-def expert_offset(slot, bits=0):
+def expert_offset(slot, bits=0, version=1, layout=None):
     if not 0 <= slot < SLOTS:
         raise IndexError(slot)
-    return DATA + min(slot, MAIN_SLOTS) * record_bytes(bits) + max(0, slot - MAIN_SLOTS) * STRIDE
+    return DATA + min(slot, MAIN_SLOTS) * record_bytes(bits, version, layout) + max(0, slot - MAIN_SLOTS) * STRIDE
 
 
-def descriptor(slot, digest, bits=0):
+def descriptor(slot, digest, bits=0, version=1, layout=None):
     layer, expert, mtp = slot_info(slot)
     return RECORD.pack(
-        expert_offset(slot, bits),
-        STRIDE if mtp else record_bytes(bits),
+        expert_offset(slot, bits, version, layout),
+        STRIDE if mtp else record_bytes(bits, version, layout),
         layer,
         expert,
         int(mtp),
-        (10 + bits if bits and not mtp else MXFP4_NATIVE),
+        (10 * version + bits if bits and not mtp else MXFP4_NATIVE),
         slot,
         0,
         digest,
     )
 
 
-def expert_meta(bits=0):
+def expert_meta(bits=0, version=1, escape_sha=None, layout=None):
+    if version == 2:
+        import base64
+        require(bits in (1, 2, 3), "Missing PQ profile")
+        layout = pq_layout(bits, layout)
+        books = pq_books()
+        per_layer = isinstance(layout[0], (list, tuple))
+        if per_layer:
+            layer_bits = [list(p) for p in layout]
+            b1s = sorted({p[0] for p in layout})
+            b2s = sorted({p[1] for p in layout})
+            book_bits = [b1s, b2s]
+            chosen = [books[str(p)][str(b)] for p, bs in enumerate(book_bits) for b in bs]
+            b1, b2 = layout[0]
+        else:
+            layer_bits = None
+            book_bits = None
+            b1, b2 = layout
+            chosen = [books[str(p)][str(b)] for p, b in enumerate(layout)]
+        n = COMPONENTS[1][2] * 2
+        require(isinstance(escape_sha, str) and len(escape_sha) == 64 and bytes.fromhex(escape_sha).hex() == escape_sha, "Missing escape checksum")
+        base = expert_meta()
+        values = [x for book in chosen for row in book for x in row]
+        packed = struct.pack("<" + "e" * len(values), *values)
+        half1, half2 = half_bytes(b1), half_bytes(b2)
+        size = half1 + half2
+        components = []
+        for key, b, off, hb in (("w1", b1, 0, half1), ("w2", b2, half1, half2)):
+            ib = b * n // 32
+            components += [
+                dict(name=key + ".signs", relative_offset=off, nbytes=n // 8),
+                dict(name=key + ".indices", relative_offset=off + n // 8, nbytes=ib),
+                dict(name=key + ".scale_codes", relative_offset=off + n // 8 + ib, nbytes=n // 128),
+                dict(name=key + ".scale_cursors", relative_offset=off + n // 8 + ib + n // 128, nbytes=n // 256),
+            ]
+        return dict(
+            base,
+            profile=quant_profile(bits, 2),
+            layout="nano-pq-dim4",
+            projection_bits=[b1, b2] if per_layer else list(layout),
+            main_stride=size,
+            mtp_offset=expert_offset(MAIN_SLOTS, bits, 2, layout),
+            escape_offset=expert_offset(SLOTS - 1, bits, 2, layout) + STRIDE,
+            escape_count=SCALE_ESCAPES,
+            escape_sha256=escape_sha,
+            scale_codes=[119, 120, 121, "escape"],
+            scale_cursor_group=32,
+            codebook_sha256=hashlib.sha256(packed).hexdigest(),
+            codebooks_f16le=[base64.b64encode(struct.pack("<" + "e" * len(book) * 4, *[x for row in book for x in row])).decode() for book in chosen],
+            components=components,
+            **({"layer_bits": layer_bits, "book_bits": book_bits} if per_layer else {}),
+        )
     if bits:
         base = expert_meta()
         n = COMPONENTS[1][2] * 2
@@ -235,11 +325,7 @@ def expert_meta(bits=0):
                 for half, key in enumerate(("w1", "w2"))
                 for name, offset, size in (
                     (key + ".indices", half * record_bytes(bits) // 2, n * bits // 8),
-                    (
-                        key + ".palettes",
-                        half * record_bytes(bits) // 2 + n * bits // 8,
-                        n // (4 << bits) + (3 * n // 64 if bits == 1 else 0),
-                    ),
+                    (key + ".palettes", half * record_bytes(bits) // 2 + n * bits // 8, n // (4 << bits) + (3 * n // 64 if bits == 1 else 0)),
                     (key + ".weight_scale", (half + 1) * record_bytes(bits) // 2 - n // 32, n // 32),
                 )
             ],
@@ -268,7 +354,7 @@ def expert_meta(bits=0):
     )
 
 
-def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0):
+def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0, version=1, layout=None):
     raw = json.dumps(meta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     expert = part == "experts"
     require(
@@ -289,9 +375,9 @@ def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0):
         1,
         0,
         PARTS[part],
-        (10 + bits if bits else MXFP4_NATIVE) if expert else TENSOR_NATIVE,
+        (10 * version + bits if bits else MXFP4_NATIVE) if expert else TENSOR_NATIVE,
         MODEL,
-        hashlib.sha256(MODEL + quant_profile(bits).encode()).digest()[:16]
+        hashlib.sha256(MODEL + quant_profile(bits,version).encode()).digest()[:16]
         if expert and bits
         else BUILD,
         file_size,
@@ -299,7 +385,7 @@ def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0):
         DATA,
         file_size - DATA,
         count,
-        record_bytes(bits) if expert else 0,
+        record_bytes(bits, version, layout) if expert else 0,
         hashlib.sha256(buf[HEADER_SIZE:]).digest(),
         data_digest,
     )
@@ -307,14 +393,14 @@ def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0):
     return buf
 
 
-def decode_prefix(buf, part, file_size, bits=0):
+def decode_prefix(buf, part, file_size, bits=0, version=1, layout=None):
     require(len(buf) == DATA, f"{part}: truncated file prefix")
     require(
         hashlib.sha256(buf[: HEADER_SIZE - 32]).digest() == buf[HEADER_SIZE - 32 : HEADER_SIZE],
         f"{part}: header checksum mismatch",
     )
     require(not bits or part == "experts", "Only expert files support quantization")
-    profile = quant_profile(bits) if bits else PROFILE
+    profile = quant_profile(bits,version) if bits else PROFILE
     fields = HEADER.unpack_from(buf)
     (
         magic,
@@ -340,15 +426,6 @@ def decode_prefix(buf, part, file_size, bits=0):
         f"{part}: wrong version, model, profile or role",
     )
     require(
-        (codec, stride)
-        == (
-            ((10 + bits if bits else MXFP4_NATIVE), record_bytes(bits))
-            if expert
-            else (TENSOR_NATIVE, 0)
-        ),
-        f"{part}: unsupported codec or stride",
-    )
-    require(
         size == file_size == off + nb
         and off == DATA
         and 0 < n <= (TABLE if expert else DATA) - HEADER_SIZE,
@@ -356,6 +433,18 @@ def decode_prefix(buf, part, file_size, bits=0):
     )
     require(hashlib.sha256(buf[HEADER_SIZE:]).digest() == index_sha, f"{part}: index checksum mismatch")
     meta = json.loads(buf[HEADER_SIZE : HEADER_SIZE + n])
+    if expert and bits and version == 2:
+        layout = [tuple(x) for x in meta["layer_bits"]] if "layer_bits" in meta else tuple(meta.get("projection_bits", ()))
+        require(len(layout) in (2, len(LAYERS)), "Missing PQ layout")
+    require(
+        (codec, stride)
+        == (
+            ((10 * version + bits if bits else MXFP4_NATIVE), record_bytes(bits, version, layout))
+            if expert
+            else (TENSOR_NATIVE, 0)
+        ),
+        f"{part}: unsupported codec or stride",
+    )
     require(
         meta.get("part") == part
         and all(meta.get(k) == v for k, v in dict(BASE, profile=profile).items()),
@@ -365,20 +454,20 @@ def decode_prefix(buf, part, file_size, bits=0):
     if expert:
         require(
             count == SLOTS
-            and nb == MAIN_SLOTS * record_bytes(bits) + PER_LAYER * STRIDE
-            and meta == expert_meta(bits),
+            and nb == MAIN_SLOTS * record_bytes(bits, version, layout) + PER_LAYER * STRIDE + (SCALE_ESCAPES if version == 2 else 0)
+            and meta == expert_meta(bits, version, meta.get("escape_sha256"), layout),
             "Invalid expert dimensions",
         )
         for slot, values in enumerate(RECORD.iter_unpack(table)):
             require(
-                descriptor(slot, values[-1], bits)
+                descriptor(slot, values[-1], bits, version, layout)
                 == table[slot * RECORD.size : (slot + 1) * RECORD.size],
                 f"Incorrect descriptor for expert slot {slot}",
             )
     else:
         require(count == len(meta["tensors"]), f"{part}: incorrect number of tensors")
     require(
-        make_prefix(part, meta, file_size, count, payload_sha, table, bits) == buf,
+        make_prefix(part, meta, file_size, count, payload_sha, table, bits, version, layout) == buf,
         f"{part}: noncanonical metadata or reserved fields",
     )
     return meta, table, payload_sha

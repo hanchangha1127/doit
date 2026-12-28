@@ -17,7 +17,7 @@ A 4,096-byte header begins with `<8sHHHH16s16sQQQQQQ32s32s` (160 bytes). The rem
 | 65,536 | Expert file only, 64-byte record descriptors |
 | 1,048,576 | First payload byte, aligned to 64 KiB |
 
-Core, experts and vision have part IDs 1, 2 and 3. Native tensor storage uses codec 1. Packed native MXFP4 uses codec 2. The loader rejects unknown IDs. [Nano Q1, Q2 and Q3](quant.md) use expert codecs 11, 12 and 13, respectively. The original native profile rejects those codecs.
+Core, experts and vision have part IDs 1, 2 and 3. Native tensor storage uses codec 1. Packed native MXFP4 uses codec 2. The loader rejects unknown IDs. [Nano Q1, Q2 and Q3 v2](quant.md) use expert codecs 23, 22 and 21, respectively (legacy v1 used 13, 12 and 11). The original native profile rejects those codecs.
 
 ## Core and vision
 
