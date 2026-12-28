@@ -55,6 +55,8 @@ class ExpertCache:
             fp.close()
         self.part.close()
         self.direct.clear()
+        if hasattr(self, "transfer_ring"):
+            del self.transfer_ring
         self.banks.clear()
         self.tables.clear()
         self.ram.clear()
@@ -63,6 +65,8 @@ class ExpertCache:
         torch.cuda.synchronize()
         self.direct.clear()
         self.bank_sizes.clear()
+        if hasattr(self, "transfer_ring"):
+            del self.transfer_ring
         self.banks.clear()
         self.tables.clear()
         self.ram.clear()
@@ -192,10 +196,19 @@ class ExpertCache:
 
     def _warm_flash(self, mtp, vision, slots):
         """Stream large main experts. Never use the Nano calibration on a Flash file."""
+        from doit_dt.format import BASE
+        from .flash_profile import boot_order, initial_score, load_profile, placement
+
+        hist = load_profile(Path(__file__).with_name("flash_warm.json"), BASE["revision"], LAYERS)
+        if self.policy != "adaptive":
+            hist = None
         self.stats.update(phase="warming", load_pct=0)
         torch.cuda.empty_cache()
         free, _ = headroom(self.stats)
-        usable = max(0, min(free - 3.4 * GIB, psutil.virtual_memory().available - 6 * GIB))
+        usable = max(
+            0,
+            min(free - (3.4 if vision else 2.95) * GIB, psutil.virtual_memory().available - 5.5 * GIB),
+        )
         records = min(int(usable // STRIDE), PER_LAYER * (len(MAIN) + int(mtp)))
         if slots:
             records = min(records, slots * (len(MAIN) + int(mtp)))
@@ -204,9 +217,8 @@ class ExpertCache:
         while True:
             drafts = min(PER_LAYER, records) if mtp else 0
             remaining = records - drafts
-            self.bank_sizes = {
-                k: remaining // len(MAIN) + int(i < remaining % len(MAIN)) for i, k in enumerate(MAIN)
-            }
+            assigned = placement(hist, LAYERS, remaining)
+            self.bank_sizes = {k: len(assigned[k[0]]) for k in MAIN}
             if mtp:
                 self.bank_sizes[DRAFT] = drafts
             try:
@@ -223,16 +235,47 @@ class ExpertCache:
             self.tables[DRAFT].order.update((i, i) for i in range(drafts))
             if drafts == PER_LAYER:
                 self.direct.add(DRAFT)
-        # Empty main slots fill on first use. Spending the budget on arbitrary
-        # experts with no Flash calibration would add latency without evidence of reuse.
+        if hist:
+            # Use measured aggregate frequency from unrelated synthetic text.
+            for n, key in enumerate(MAIN):
+                layer = key[0]
+                active = sorted(assigned[layer])
+                table = self.tables[key]
+                table.score = [initial_score(x) for x in hist[layer]]
+                if active:
+                    self._bulk([slot_of(layer, i) for i in active], self.banks[key])
+                    table.order.update((i, row) for row, i in enumerate(active))
+                if len(active) == PER_LAYER:
+                    self.direct.add(key)
+                self.stats["load_pct"] = 50 + int(25 * (n + 1) / len(MAIN))
+            torch.cuda.synchronize()
         self.capacity = remaining // len(MAIN)
         self.ram_limit = min(
-            MAIN_SLOTS, max(0, int((psutil.virtual_memory().available - 6 * GIB) // STRIDE))
+            MAIN_SLOTS, max(0, int((psutil.virtual_memory().available - 5 * GIB) // STRIDE))
         )
+        if hist and self.auto:
+            selected = boot_order(hist, LAYERS, assigned)[: self.ram_limit]
+            for j in range(0, len(selected), 32):
+                if psutil.virtual_memory().available < 5 * GIB:
+                    break
+                jobs = []
+                for layer, i in selected[j : j + 32]:
+                    slot = slot_of(layer, i)
+                    block = self._host_record()
+                    jobs.append((slot, block, self.pool.submit(self._read, slot, block.numpy())))
+                for slot, block, job in jobs:
+                    job.result()
+                    self.ram[slot] = block
+                self.stats["load_pct"] = 75 + int(19 * len(self.ram) / len(selected))
+            # Preload order is hottest first. Reclaim the cold end first if
+            # the driver reduces the available UMA budget during prefill.
+            self.ram = OrderedDict(reversed(self.ram.items()))
+            self.preload_bytes += STRIDE * len(self.ram)
         self.primed = (mtp, vision)
         self.refresh_stats()
         self.stats.update(
-            preloaded=drafts,
+            preloaded=self.stats["resident_records"],
+            flash_calibrated=bool(hist),
             preload_bytes=self.preload_bytes,
             load_pct=100,
             cache_slots=self.capacity,
@@ -241,38 +284,64 @@ class ExpertCache:
         )
         print(
             f"Flash: {drafts} draft experts resident, {remaining} main GPU slots, "
-            f"{self.ram_limit} host slots available on demand",
+            f"{len(self.ram)}/{self.ram_limit} host slots preloaded",
             flush=True,
         )
 
     def flash_admission(self, layer, mtp, pairs, cold, ram):
+        """Compare current demand with aged use across earlier turns.
+
+        Plan every promotion before the first transfer completes. Never evict a
+        pending host source; ordering of async completions cannot change winners.
+        """
         key = (layer, mtp)
         table = self.tables[key]
-        # Prefill uses counted popularity, decode emphasizes recent reuse.
-        candidates = sorted(cold, key=lambda i: (-len(pairs[i]), i))
-        count = max(10, self.ram_limit // len(MAIN))
-        admits = set(candidates[:count])
-        protected = {slot_of(layer, i, mtp) for i in ram}
+        order = table.order
+        table.observe_flash(pairs)
+        base = slot_of(layer, 0, mtp)
+        existing = {slot - base for slot in self.ram if base <= slot < base + PER_LAYER}
+        pool = set(order) | set(pairs)
+
+        def rank(i):
+            return (table.priority(i), len(pairs.get(i, ())), int(i in order), -i)
+
+        winners = set(sorted(pool, key=rank, reverse=True)[: table.capacity])
+        promoted = winners.difference(order)
+        # Do not replace GPU residents until the incoming row has arrived.
+        vacant = list(range(len(order), table.capacity))
+        victims = sorted(set(order) - winners, key=rank)
+        targets = {}
+        for i in sorted(promoted, key=rank, reverse=True):
+            if vacant:
+                targets[i] = (vacant.pop(0), None)
+            else:
+                victim = victims.pop(0)
+                targets[i] = (order[victim], victim)
+        # Distribute the RAM budget across the separate layer working sets.
+        # Limit the incoming population on long scans. Higher-frequency old
+        # residents can outlive a one-off selection even if they missed this pass.
+        count = max(1, self.ram_limit // len(MAIN)) if self.ram_limit else 0
+        retained = set(sorted((existing | set(cold)) - winners, key=rank, reverse=True)[:count])
+        admits = retained.intersection(cold)
+        protected = {base + i for i in ram}
         for slot in protected:
             self.ram.move_to_end(slot)
-        keep = set(sorted(pairs, key=lambda i: (-len(pairs[i]), i))[: table.capacity])
+        obsolete = [base + i for i in sorted(existing - retained - set(ram), key=rank)]
 
-        def retain(group, stage):
+        def retain(group, stage, bank):
             for j, i in enumerate(group):
-                slot = slot_of(layer, i, mtp)
-                if i in keep and i not in table.order:
-                    if len(table.order) < table.capacity:
-                        row = len(table.order)
-                    else:
-                        victim = next((k for k in table.order if k not in keep), None)
-                        if victim is None:
-                            continue
-                        row = table.order.pop(victim)
-                    self.banks[key][row].copy_(self.scratch[j], non_blocking=True)
-                    table.order[i] = row
+                slot = base + i
+                if i in targets:
+                    row, victim = targets[i]
+                    if victim is not None:
+                        order.pop(victim)
+                    self.banks[key][row].copy_(bank[j], non_blocking=True)
+                    order[i] = row
                     self.ram.pop(slot, None)
-                elif i in admits and self.ram_limit and slot not in self.ram:
-                    if len(self.ram) < self.ram_limit:
+                elif i in admits:
+                    if obsolete:
+                        buf = self.ram.pop(obsolete.pop(0))
+                    elif len(self.ram) < self.ram_limit:
                         try:
                             buf = self._host_record()
                         except (MemoryError, OSError):
@@ -281,7 +350,7 @@ class ExpertCache:
                     else:
                         if not self.ram or next(iter(self.ram)) in protected:
                             continue
-                        _, buf = self.ram.popitem(last=False)
+                        _, buf = self.pop_victim()
                     buf.copy_(stage[j])
                     self.ram[slot] = buf
 
@@ -389,7 +458,9 @@ class ExpertCache:
         elif self.auto:
             # Recover after a transient memory spike without a second SSD warmup.
             # Only allocate on actual eviction, at most 128 new slots per interval.
-            extra = min(128, max(0, int((available - 6 * GIB) // STRIDE)))
+            extra = max(0, int((available - (5 if FLASH else 6) * GIB) // STRIDE))
+            if not FLASH:
+                extra = min(128, extra)
             capacity = sum(
                 PER_LAYER - size for key, size in self.bank_sizes.items() if key in self.banks
             )

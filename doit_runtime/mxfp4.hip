@@ -92,6 +92,22 @@ extern "C" __global__ void expert_four(
   }
 }
 
+// Tiled Flash prompt convolution. Read four BF16 samples directly, without a
+// [tokens, channels, 4] FP32 product tensor or an expanded FP32 input copy.
+extern "C" __global__ void causal_four_silu(
+    const unsigned short *x,const float *coeff,float *result){
+  constexpr int dim=DT_GDP_HEADS*704;
+  int col=blockIdx.x*blockDim.x+threadIdx.x;
+  int at=blockIdx.y*dim+col;
+  float sum=0.f;
+  #pragma unroll
+  for(int j=0;j<4;j++){
+    float a=__uint_as_float(((unsigned)x[at+j*dim])<<16);
+    sum+=a*coeff[4*col+j];
+  }
+  result[at]=sum/(1.f+expf(-sum));
+}
+
 // Each wave owns a value channel and retains its recurrent row for the entire chunk.
 extern "C" __global__ void gdp_batch(
     const float* q, const float* k, const float* v, const float* beta,

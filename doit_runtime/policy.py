@@ -22,6 +22,17 @@ class Residency:
     def clear(self):
         self.order.clear()
 
+    def observe_flash(self, pairs):
+        # A new tile contributes at most three uses; a very long prompt must
+        # not drown out continued evidence from successive smaller batches.
+        self.tick += 1
+        for expert, positions in pairs.items():
+            age = min(1024, self.tick - self.clock[expert])
+            self.score[expert] = min(
+                12.0, self.score[expert] * 0.9**age + min(3.0, math.log2(1 + len(positions)))
+            )
+            self.clock[expert] = self.tick
+
     def observe_prompt(self, pairs):
         # A long prompt can touch nearly every expert. Use it as a bounded
         # popularity hint, not a reason to evict the previous conversation.

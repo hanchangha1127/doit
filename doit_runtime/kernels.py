@@ -93,6 +93,11 @@ class Wave32:
             "hipModuleGetFunction",
         )
         self.gdp_fn = P()
+        self.conv_fn = P()
+        check(
+            hip.hipModuleGetFunction(c.byref(self.conv_fn), self.module, b"causal_four_silu"),
+            "causal_four_silu",
+        )
         self.pack_fn = P()
         check(hip.hipModuleGetFunction(c.byref(self.pack_fn), self.module, b"pack_fp_kv"), "pack_fp_kv")
         self.flash_fns = {}
@@ -205,6 +210,43 @@ class Wave32:
             "flash_attention",
         )
         return out.flatten(1)
+
+    def convolution(self, joined, coeff):
+        length = len(joined) - 3
+        dim = self._gdp_heads * 704
+        if (
+            not 1 <= length <= 65535
+            or joined.shape != (length + 3, dim)
+            or coeff.shape != (dim, 4)
+            or joined.dtype != torch.bfloat16
+            or coeff.dtype != torch.float32
+            or not joined.is_cuda
+            or joined.device != coeff.device
+            or not joined.is_contiguous()
+            or not coeff.is_contiguous()
+            or dim % 256
+        ):
+            raise ValueError("Invalid four-tap GDP input")
+        out = torch.empty((length, dim), device=joined.device, dtype=torch.float32)
+        ptrs = [P(t.data_ptr()) for t in (joined, coeff, out)]
+        params = (P * 3)(*(c.addressof(ptr) for ptr in ptrs))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.conv_fn,
+                dim // 256,
+                length,
+                1,
+                256,
+                1,
+                1,
+                0,
+                P(torch.cuda.current_stream().cuda_stream),
+                params,
+                None,
+            ),
+            "causal_four_silu",
+        )
+        return out
 
     def gdp(self, q, k, v, beta, decay, state, *, capture=False):
         n = len(q)

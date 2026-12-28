@@ -189,6 +189,17 @@ async function poll(){
   $("readLabel").textContent="Expert reads"+(d.expert_drive?" · "+d.expert_drive:"");
   $("read").textContent=d.read_bytes>=1073741824?gb(d.read_bytes)+" GiB":((d.read_bytes||0)/1048576).toFixed(1)+" MiB";
   $("prefix").textContent=(d.prefix_tokens||0)+" tok";
+  if($("ppReadsRow") && $("ppWaitRow")){
+    const flash=d.model==="doit-flash" && d.ready && d.prefill_records!=null;
+    $("ppReadsRow").hidden=$("ppWaitRow").hidden=!flash;
+    if(flash){
+      const prefill=d.phase==="prefill";
+      const bytes=prefill?d.read_bytes:d.prefill_bytes;
+      const wait=prefill?d.host_wait_s:d.prefill_wait_s;
+      $("ppReads").textContent=d.prompt_tokens?gb(bytes)+" GiB":"—";
+      $("ppWait").textContent=d.prompt_tokens?(wait||0).toFixed(2)+" s":"—";
+    }
+  }
   const depth=d.busy?(d.mtp_active_depth??d.mtp_depth):d.mtp_depth;
   $("mtpResident").textContent=d.ready?(d.mtp_resident||0)+" / 512"+(d.mtp_pinned?" · Pinned":""):"—";
   $("mtpHits").textContent=d.mtp_routes?(100*d.mtp_hits/d.mtp_routes).toFixed(1)+"%":"—";

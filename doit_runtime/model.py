@@ -13,6 +13,7 @@ from doit_dt.format import FLASH, BASE
 import numpy as np
 from .cache import ExpertCache
 from .prefix import PrefixCache
+from .loading import Ahead
 from .prefill import group_plan
 from .context import CONTEXTS, attend, trim_attention
 from .kernels import Wave32
@@ -56,14 +57,18 @@ def mqa(x, w, prev):
     return project(out, w, "attention.wo").float(), record
 
 
-def gdp(x, w, prev, checkpoint, kernel=None):
+def gdp(x, w, prev, checkpoint, kernel=None, cut=None):
     length = len(x)
     heads = GDP_HEADS
     projections, gate = F.linear(x, w["_qkv"]).split((heads * 704, heads * 64), -1)
     prior = prev[0] if prev else projections.new_zeros((3, projections.shape[1]))
     joined = torch.cat((prior, projections))
-    conv = joined.float().unfold(0, 4, 1)
-    q, k, v = F.silu((conv * w["_conv"]).sum(-1)).split([heads * 128, heads * 384, heads * 192], -1)
+    if FLASH and kernel is not None and length >= 128:
+        mixed = kernel.convolution(joined, w["_conv"])
+    else:
+        conv = joined.float().unfold(0, 4, 1)
+        mixed = F.silu((conv * w["_conv"]).sum(-1))
+    q, k, v = mixed.split([heads * 128, heads * 384, heads * 192], -1)
     q = F.normalize(q.view(length, heads, 128), dim=-1, eps=1e-6) / math.sqrt(128)
     k = F.normalize(k.view(length, heads, 3, 128), dim=-1, eps=1e-6)
     v = v.view(length, heads, 3, 64)
@@ -76,7 +81,14 @@ def gdp(x, w, prev, checkpoint, kernel=None):
     ys = []
     saved = []
     fused = kernel is not None
-    if fused:
+    if fused and cut is not None:
+        # One exact turn-boundary snapshot without a second MoE pass or
+        # materializing the recurrent state for every prompt position.
+        a, first = kernel.gdp(q[:cut], k[:cut], v[:cut], beta[:cut], decay[:cut], s)
+        b, s = kernel.gdp(q[cut:], k[cut:], v[cut:], beta[cut:], decay[cut:], first)
+        batch = torch.cat((a, b))
+        saved = [(joined[cut : cut + 3].clone(), first)]
+    elif fused:
         batch, s = kernel.gdp(q, k, v, beta, decay, s, capture=checkpoint)
         if checkpoint:
             saved = [(joined[j + 1 : j + 4], s[j]) for j in range(length - 1)]
@@ -88,7 +100,7 @@ def gdp(x, w, prev, checkpoint, kernel=None):
             err = v[t, :, j] - (s * key[:, :, None]).sum(1)
             s = s + key[:, :, None] * (err * beta[t, :, j, None])[:, None, :]
         ys.append((s * q[t, :, :, None]).sum(1))
-        if checkpoint and t < length - 1:
+        if (checkpoint and t < length - 1) or t + 1 == cut:
             saved.append((joined[t + 1 : t + 4], s))
     y = (batch if fused else torch.stack(ys)) * F.silu(gate.float()).view(length, heads, 64)
     out = norm(y, w["attention.o_norm.weight"].view(heads, 64)).flatten(1)
@@ -100,6 +112,13 @@ def gdp(x, w, prev, checkpoint, kernel=None):
 
 
 def load_tensors(part, region, callback=None):
+    if FLASH and region == "text":
+        with Ahead(part) as reader:
+            return _read_tensors(part, region, callback, reader)
+    return _read_tensors(part, region, callback, None)
+
+
+def _read_tensors(part, region, callback, reader):
     weights = {}
     # The 2.75 GiB Flash input table is read by token ID. Keep the output projection on GPU.
     # Build the packed QKV destination directly to avoid a second copy at load time.
@@ -144,14 +163,18 @@ def load_tensors(part, region, callback=None):
         raw = dest.reshape(-1).view(torch.uint8)
         import hashlib
 
-        digest = hashlib.sha256()
-        for start in range(0, raw.numel(), 32 << 20):
-            dst = raw[start : start + (32 << 20)]
-            block = bytearray(dst.numel())
-            part.read_into(spec["offset"] + start, block)
-            digest.update(block)
-            dst.copy_(torch.frombuffer(block, dtype=torch.uint8))
-        if digest.hexdigest() != spec["sha256"]:
+        if reader is not None and raw.numel() >= 1048576:
+            checksum = reader.load(raw, spec["offset"])
+        else:
+            digest = hashlib.sha256()
+            for start in range(0, raw.numel(), 32 << 20):
+                dst = raw[start : start + (32 << 20)]
+                block = bytearray(dst.numel())
+                part.read_into(spec["offset"] + start, block)
+                digest.update(block)
+                dst.copy_(torch.frombuffer(block, dtype=torch.uint8))
+            checksum = digest.hexdigest()
+        if checksum != spec["sha256"]:
             raise IOError("Invalid tensor checksum " + name)
         if name not in fused:
             weights[name] = dest
@@ -204,6 +227,7 @@ class Decoder:
         self.stats["gpu"] = torch.cuda.get_device_name(0)
         self.kernel = Wave32()
         with Part(folder, "core") as part:
+            self.core_digest = part.payload_hash.hex()
             with tempfile.TemporaryDirectory(prefix="doit-") as temp:
                 path = Path(temp) / "tekken.json"
                 path.write_bytes(part.get("tekken.json", "assets"))
@@ -301,7 +325,11 @@ class Decoder:
         latent = project(x, w, "routed_expert_down_proj")
         key = (layer, mtp)
         capacity = self.cache.bank_sizes.get(key, self.cache.capacity)
-        grouped = ids.numel() > min(120, len(self.cache.ring[0]))
+        grouped = (FLASH and key not in self.cache.direct) or ids.numel() > min(
+            120, len(self.cache.ring[0])
+        )
+        if FLASH and key in self.cache.direct and ids.numel() <= 512:
+            grouped = False
         if not grouped and ids.numel() > capacity:
             grouped = len(set(ids.flatten().tolist())) > capacity
         if grouped:
@@ -321,9 +349,11 @@ class Decoder:
 
         return run
 
-    def forward(self, embeddings, state, checkpoint=False):
+    def forward(self, embeddings, state, checkpoint=False, *, cut=None):
+        if cut is not None and (checkpoint or not 0 < cut < len(embeddings)):
+            raise ValueError("Invalid prefix snapshot position")
         r = embeddings.float()[:, None, :].expand(-1, 3, -1)
-        rollback = [{} for _ in range(len(embeddings) - 1)] if checkpoint else []
+        rollback = [{} for _ in range(len(embeddings) - 1)] if checkpoint else ([{}] if cut else [])
         for block, (i, kind, mode, w) in enumerate(self.blocks):
             if self.stats.get("phase") == "prefill":
                 self.stats["block"] = block + 1
@@ -333,8 +363,8 @@ class Decoder:
                 run = self.plan_moe(shortcut, w, i)
             x = read_streams(r, w, "attention_connection.reader", "attention_norm")
             if kind == "M":
-                y, state[i], backup = gdp(x, w, state.get(i), checkpoint, self.kernel)
-                if checkpoint:
+                y, state[i], backup = gdp(x, w, state.get(i), checkpoint, self.kernel, cut)
+                if rollback:
                     for point, pair in zip(rollback, backup, strict=True):
                         point[i] = pair
             else:
@@ -342,6 +372,9 @@ class Decoder:
                 if checkpoint:
                     for j, point in enumerate(rollback):
                         point[i] = trim_attention(state[i], len(rollback) - j)
+                elif cut:
+                    record = trim_attention(state[i], len(embeddings) - cut)
+                    rollback[0][i] = tuple(t.clone() for t in record)
             r = write_streams(r, w, "attention_connection", y)
             if mode in ("E", "-"):
                 x = read_streams(r, w, "ffn_connection.reader", "ffn_norm")

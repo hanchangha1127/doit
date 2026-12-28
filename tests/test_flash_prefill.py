@@ -1,0 +1,130 @@
+"""Deterministic CPU checks for Flash streaming, fixed prompt state and admission."""
+
+import tempfile
+import unittest
+from collections import OrderedDict, defaultdict
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+
+import torch
+from doit_runtime.flash_stream import layout, contiguous_runs
+from doit_runtime.prefix import PrefixCache, checkpoint_boundary
+from doit_runtime.flash_profile import placement, boot_order
+from doit_runtime.template import read_snapshot, write_snapshot, prologue
+from doit_runtime.policy import Residency
+from doit_runtime.cache import ExpertCache
+
+
+class FlashPrefill(unittest.TestCase):
+    def test_shared_document(self):
+        tok = SimpleNamespace(id_to_byte_piece=lambda i: b"\n" if i == 1234 else b"a")
+        first = [1, 3] + [1000] * 130 + [1234, 1400, 4, 34, 35]
+        cut = checkpoint_boundary(first, tok, 2)
+        self.assertEqual(cut, 133)
+        self.assertEqual(checkpoint_boundary(first, tok, cut), 0)
+        self.assertEqual(checkpoint_boundary([1, 3, 1201, 4, 34, 35], tok, 2), 4)
+        self.assertEqual(checkpoint_boundary([1, 17, 1200, 18, 3, 1201, 4], tok, 0), 5)
+
+    def test_placement(self):
+        layers = (5, 7, 9)
+        hist = {k: [0] * 512 for k in layers}
+        hist[5][7] = 45
+        hist[5][2] = 99
+        hist[9][10] = 22
+        for count in (0, 1, 3, 5, 1025, 1536):
+            allocation = placement(hist, layers, count)
+            gpu = {(layer, e) for layer, items in allocation.items() for e in items}
+            self.assertEqual(len(gpu), count)
+            self.assertFalse(gpu.intersection(boot_order(hist, layers, allocation)))
+        self.assertEqual(placement(hist, layers, 1)[5], [2])
+
+    def test_exact_template_lookup(self):
+        p = PrefixCache(capacity=1)
+        p.pin([1, 36, 3], {0: ("fixed",)}, "template")
+        forecast = p.lookup([1, 36, 3, 100])
+        self.assertEqual(forecast[0], 3)
+        forecast[1][0] = None
+        self.assertEqual(p.lookup([1, 36, 3, 200])[1][0], ("fixed",))
+        self.assertEqual(p.lookup([1, 36, 4, 200])[0], 0)
+        p.remember([1, 36, 3, 100], {0: (torch.zeros(1),)}, torch.ones(1))
+        self.assertEqual(p.lookup([1, 36, 3, 100, 4])[0], 4)
+        self.assertEqual(p.lookup([1, 36, 3])[0], 3)
+        self.assertEqual(p.lookup([1, 17, 4])[0], 0)
+
+    def test_template_excludes_user_turn(self):
+        class Encoder:
+            def encode_chat_completion(self, req):
+                assert len(req.messages) == 1 and req.messages[0].content == ""
+                return SimpleNamespace(tokens=[1, 36, 5, 37, 3, 4])
+
+        self.assertEqual(prologue(Encoder(), "off"), [1, 36, 5, 37, 3])
+
+    def test_snapshot_integrity_and_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "snapshot.bin"
+            spec = [
+                (0, ((torch.float32, (4,)), (torch.uint8, (16,)))),
+                (-1, ((torch.bfloat16, (3, 2)),)),
+            ]
+            state = {0: (torch.randn(4), torch.arange(16, dtype=torch.uint8))}
+            h = torch.randn(3, 2, dtype=torch.bfloat16)
+            key = bytes(32)
+            write_snapshot(p, key, spec, state, h)
+            out, hidden = read_snapshot(p, key, spec, "cpu")
+            torch.testing.assert_close(out, state, rtol=0, atol=0)
+            torch.testing.assert_close(hidden, h, rtol=0, atol=0)
+            with self.assertRaises(ValueError):
+                read_snapshot(p, bytes([1]) * 32, spec, "cpu")
+            blob = bytearray(p.read_bytes())
+            blob[71] ^= 32
+            p.write_bytes(blob)
+            with self.assertRaises(ValueError):
+                read_snapshot(p, key, spec, "cpu")
+            p.write_bytes(blob[:80])
+            with self.assertRaises(ValueError):
+                read_snapshot(p, key, spec, "cpu")
+
+    def test_runs_do_not_bridge_gaps(self):
+        self.assertEqual(
+            list(contiguous_runs([0, 1, 3, 4, 5, 6, 7, 19])), [(0, 2), (2, 6), (6, 7), (7, 8)]
+        )
+        self.assertEqual(list(contiguous_runs([])), [])
+
+    def test_layout_preserves_each_route(self):
+        for ids in ([4, 2, 7, 1, 2], [1, 2, 1, 2, 1, 2, 2, 2, 1, 2, 1]):
+            pairs = defaultdict(list)
+            for pos, expert in enumerate(ids):
+                pairs[expert].append(pos)
+            group = sorted(pairs, reverse=True)
+            pos, rows, packed = layout(group, pairs)
+            flat = [row for row, _, count in rows for _ in range(count)] if packed else rows
+            self.assertEqual(sorted(pos), list(range(len(ids))))
+            self.assertEqual([group[r] for r in flat], [ids[i] for i in pos])
+            self.assertEqual(len(flat), len(ids))
+
+    def test_admission_across_nonsequential_groups(self):
+        cache = ExpertCache.__new__(ExpertCache)
+        cache.policy = "adaptive"
+        cache.tables = {(5, False): Residency(2)}
+        table = cache.tables[5, False]
+        table.order.update({1: 0, 2: 1})
+        cache.banks = {(5, False): torch.tensor([[1], [2]])}
+        cache.ram = OrderedDict([(3, torch.tensor([3])), (4, torch.tensor([4]))])
+        cache.ram_limit = 2
+        cache._host_record = lambda: torch.empty(1, dtype=torch.int64)
+        pairs = {1: [1, 4], 3: [3] * 10, 5: [5], 6: [6] * 6}
+        with (
+            patch("doit_runtime.cache.slot_of", side_effect=lambda l, i, m: i),
+            patch("doit_runtime.cache.MAIN", [5]),
+        ):
+            put = cache.flash_admission(5, False, pairs, [5, 6], [3])
+            for batch in [[6], [5], [3]]:
+                data = torch.tensor(batch).view(-1, 1)
+                put(batch, data, data)
+        self.assertEqual(set(table.order), {3, 6})
+        self.assertEqual(len(set(table.order.values())), 2)
+        for e, row in table.order.items():
+            self.assertEqual(int(cache.banks[5, False][row]), e)
+        self.assertFalse(set(cache.ram) & set(table.order))
+        self.assertLessEqual(len(cache.ram), 2)

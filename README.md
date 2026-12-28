@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs each preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. No inference requests are sent to a model provider.
+doit runs each preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">

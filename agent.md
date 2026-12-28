@@ -105,6 +105,12 @@ The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch
 - The model's official reasoning levels are Low, High and Max. High is the default. Off is a local direct-answer template using an empty thinking span. Thinking tokens consume the context budget. The chat page streams Nano's thinking text in a collapsible panel. Final answers and fenced code blocks are separate. Only the final answer is added to subsequent messages. Off requests a direct answer.
 - Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload model** on Monitor. The model runs in its own process. Unload waits for that process to exit, including its core tensors, host transfers, experts and HIP context. The HTTP service remains online, and /health returns 503 until reload completes. Loading again reinitializes the runtime and caches. Check worker_pid and core_loaded on the status endpoint.
 
+### Flash prefill checks
+
+A new Flash load may compute and save the fixed chat header under `.runtime/flash-template/` before the server is ready. This is a local runtime cache and is not distributed with the model. If a snapshot is missing or its checksum fails, the worker builds a new one. Live conversations are cached only in the worker's memory. Reusing an exact prefix avoids the corresponding main-model work.
+
+Run `python bench_flash_prefill.py --document` on an idle Flash server to measure the first request, a repeat, a follow-up and two different questions on a common document. The included `flash_warm.json` holds aggregate counts from the fixed synthetic corpus in `calibrate_flash.py`. If regenerating for comparison, unload the server first and pass a new output file to `python calibrate_flash.py --output other-profile.json`.
+
 ## 5. Call the local API
 
 The base URL is `http://127.0.0.1:8080/v1`. The default ID is `doit-nano`. Select `doit-flash` for the experimental Flash runtime. `/v1/models` lists installed profiles and marks the active one. Include the active ID in chat requests. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.

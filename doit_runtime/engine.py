@@ -1,6 +1,7 @@
 """GPU-owned resources. This module is imported exclusively in the inference child."""
 
 import gc
+import time
 import psutil
 import torch
 from .memory import headroom
@@ -27,13 +28,14 @@ class Engine:
 
     @torch.inference_mode()
     def load(self):
+        start = time.perf_counter()
         torch.set_num_threads(max(1, min(6, psutil.cpu_count(logical=False) or 4)))
         print("Loading " + BASE["architecture"] + " core and compiling GPU kernels...", flush=True)
         self.stats["expert_stride"] = STRIDE
         print(f"Expert source: {self.expert_dir / filename('experts')}", flush=True)
         self.stats["expert_drive"] = self.expert_dir.anchor.rstrip("/\\") or "/"
         model = Decoder(self.folder, self.stats, self.slots or 128, expert_dir=self.expert_dir)
-        model.tile = min(512, self.tile) if FLASH else self.tile
+        model.tile = min(2048, self.tile) if FLASH else self.tile
         try:
             model.options(
                 self.settings["mtp"],
@@ -44,11 +46,16 @@ class Engine:
             model.cache.policy = self.policy
             model.cache.warm(self.settings["mtp"], self.settings["vision"], self.slots or None)
             model.chunk = 8 if FLASH else min(12, min(model.cache.bank_sizes.values()) // 10)
+            if FLASH:
+                from .template import prime
+
+                prime(model, self.settings)
         except BaseException:
             model.cache.close()
             raise
         self.engine = model
         self.stats["core_loaded"] = True
+        self.stats["service_load_s"] = time.perf_counter() - start
         self.record_memory()
 
     @torch.inference_mode()
@@ -76,6 +83,12 @@ class Engine:
                 cache.restore_capacity(new["mtp"], new["vision"])
         torch.cuda.empty_cache()
         self.engine.configure_attention(new["kv_bits"], new["flash_attention"])
+        if FLASH and any(
+            new[k] != self.settings[k] for k in ("kv_bits", "flash_attention", "mtp", "thinking")
+        ):
+            from .template import prime
+
+            prime(self.engine, new, build=False)
         self.record_memory()
 
     def release(self):

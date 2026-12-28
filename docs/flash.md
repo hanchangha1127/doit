@@ -4,7 +4,23 @@
 
 The runtime supports an experimental Flash text path. A fresh process reads the Flash profile, selects the 40-head GDP and 32-head MQA kernels, and uses the model's logit-space router bias. It maps input embeddings by token, prioritizes MTP on GPU and streams nonresident main experts from the SSD.
 
-## Memory and speed
+## Flash prefill
+
+Use the [Flash prefill report](../reports/flash-prefill.json) to distinguish the time from model selection to readiness, the time from sending a prompt to the first token (TTFT), and actual generation speed. The GPU is still gated by storage bandwidth on the tested external SSD.
+
+- The worker streams the core through three bounded buffers while checking each tensor's original digest. It reserves draft experts first, then ranks main experts from a [synthetic calibration](../calibrate_flash.py). All ten routed experts are evaluated. The DT weights do not change.
+- Six pinned host slices feed two GPU slices on a separate HIP stream. An expert is consumed when its transfers finish, even if an earlier request is slower. The output still uses the original token and routing order.
+- The fixed, empty user-message header is evaluated once during Flash preparation. Later loads can restore it from a checksummed, tensor-only file in `.runtime/flash-template/`. Its key includes the model, expert payload, token IDs, runtime, device and KV settings. **No conversation text or live prompt state is persisted to disk.** Only exact token-prefix matches are reused. A system message or a different effort level can change the prefix. Images bypass conversation prefix reuse.
+- Turn boundaries and document breaks can retain an extra in-memory checkpoint without a second pass over the experts. Snapshots are bounded and are discarded on unload. A different trailing question can reuse a matching document. A cache hit is not guaranteed.
+- The default Flash prompt tile cap is 2,048 tokens, reduced under memory pressure. A fused HIP operation evaluates the four-tap convolution and SiLU on larger tiles. The dense prefix cache is bounded to 2,048 positions. The model context limit is separate.
+
+On the 64 GiB Radeon 8060S system, the first request after reloading Flash for the same **26-token** arithmetic test took **19.46 s**, versus **40.32 s** before these changes. That result reused the 14-token template but no earlier question or answer. An immediate identical request took 0.02 s. The short follow-up took 15.52 s. Storage, driver memory budgets and OS page cache state can move these numbers substantially. The first build of the empty template in development took 25.41 s and later restoration took about 0.15 s. This one-time work is outside TTFT.
+
+The first pass over a 729-token retrieval prompt took 94.70 s to the first token, with 93.23 GB of requested expert reads. On the next question about the same document, the engine reused 714 tokens and reached the first token in 25.03 s with 25.06 GB requested. Both answers matched the expected color. Mean GPU utilization during prefill was 27.93% for the initial document and 3.54% for the second question. The initial arithmetic test improved from 2.84% to 4.60%. These runs did not sustain 80% GPU utilization. The workload remains storage-bound.
+
+Start the server with Flash, let it finish preparing, and run `python bench_flash_prefill.py --document` against the idle loopback service. Use a freshly loaded worker when comparing the first request. The optional document test can read tens of GB. Monitor reports **PP expert reads** (application-requested bytes, including OS cache hits) and **PP batch wait** (time waiting for host batches, which may overlap device work). PP speed uses uncached tokens only.
+
+## Earlier baseline
 
 The 64 GiB Windows test machine loaded all 512 draft experts. A 26-token prompt asking for 2 + 2 returned 4 after 40.34 seconds to the first token. A separate 31-token counting prompt generated eight tokens in 57.95 seconds including prefill. The target verified all five draft candidates, including the third position. All 380 draft routes were GPU hits, with no MTP file reads. Main experts still incurred substantial SSD traffic. These are short functional checks with FP8 main K/V, BF16 MTP K/V and an external SSD. Do not infer long-context, multimodal or production performance from them.
 

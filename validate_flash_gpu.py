@@ -72,3 +72,10 @@ for i in range(n):
         s = s + kk[:, :, None] * (err * beta[i, :, j, None])[:, None, :]
     torch.testing.assert_close(steps[i], s, rtol=1e-5, atol=1e-5)
 print("Flash 40-head GDP rollback OK")
+for length in (1, 128, 512, 2048):
+    joined = torch.randn(length + 3, 28160, dtype=torch.bfloat16, device="cuda")
+    weights = torch.randn(28160, 4, device="cuda")
+    ref = torch.nn.functional.silu((joined.float().unfold(0, 4, 1) * weights).sum(-1))
+    out = k.convolution(joined, weights)
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    print("Flash fused convolution", length, "max error", float((out - ref).abs().max()))

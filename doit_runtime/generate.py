@@ -7,9 +7,11 @@ import codecs
 
 from PIL import Image
 import torch
+from doit_dt.format import FLASH
 from .memory import headroom
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from .vision import encode
+from .prefix import checkpoint_boundary
 
 from .settings import DEFAULTS, MODEL_ID, STATS  # noqa: F401
 
@@ -144,6 +146,8 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
     free = headroom(stats)[0]
     reusable = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
     available = (free + 0.8 * reusable) / 1024**3
+    if FLASH and available < 2.4:
+        tile = min(tile, 512 if available < 1.6 else 1024)
     if available < 1.6 or images:
         tile = min(tile, 768)
     elif available < 2.7:
@@ -164,15 +168,33 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
             embeddings[positions] = feats
         stats["phase"] = "prefill"
     # Never key image features by the repeated image placeholder token.
-    offset, state, prior = (0, {}, None) if images or long else model.prefix.lookup(ids)
+    offset, state, prior = (0, {}, None) if images or (long and not FLASH) else model.prefix.lookup(ids)
     stats.update(prefix_tokens=offset, prefilled=offset)
     hs = [prior] if prior is not None else []
     mtp_state = None
-    for pos in range(offset, len(ids), tile):
+    if long and offset and depth and limit > 2:
+        # Prime the draft's shifted embeddings for the cached main-model prefix.
+        for pos in range(0, offset, tile):
+            end = min(offset, pos + tile)
+            _, mtp_state = model.draft(model.embed(ids[pos + 1 : end + 1]), prior[pos:end], mtp_state)
+    # In direct-answer mode the next request continues after [/INST], without
+    # the synthetic empty thinking span. Keep both exact matching boundaries.
+    boundary = (
+        checkpoint_boundary(ids, model.tokenizer.instruct_tokenizer.tokenizer, offset)
+        if FLASH and not images and not long
+        else 0
+    )
+    # Anchor the first dense page at the same absolute position even when
+    # the cached template precedes a very long first tile.
+    split_first = long and FLASH and 0 < offset < 2048 and offset + tile > 2048
+    positions_to_process = (
+        [offset, *range(2048, len(ids), tile)] if split_first else range(offset, len(ids), tile)
+    )
+    for pos in positions_to_process:
         if cancelled.is_set():
             return "cancelled"
         if long:
-            end = min(pos + tile, len(ids))
+            end = 2048 if split_first and pos == offset else min(pos + tile, len(ids))
             embed = model.embed(ids[pos : end + 1])
             if feats is not None:
                 pairs = [(n - pos, j) for j, n in enumerate(positions) if pos <= n < pos + len(embed)]
@@ -180,12 +202,21 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
                     dst, src = zip(*pairs)
                     embed[list(dst)] = feats[list(src)]
             h, _ = model.forward(embed[: end - pos], state)
+            if FLASH and not images and pos == offset and end <= 2048:
+                model.prefix.remember(ids[:end], state, torch.cat([*hs, h]))
             if depth and limit > 2 and len(embed) > 1:
                 _, mtp_state = model.draft(embed[1:], h[: len(embed) - 1], mtp_state)
             stats["prefilled"] = end
-            stats["prefill_tps"] = end / (time.perf_counter() - start)
+            stats["prefill_tps"] = (end - offset) / (time.perf_counter() - start)
             continue
-        h, _ = model.forward(embeddings[pos : pos + tile], state)
+        block = embeddings[pos : pos + tile]
+        if pos < boundary < pos + len(block):
+            h, snapshots = model.forward(block, state, cut=boundary - pos)
+            model.prefix.remember(ids[:boundary], snapshots[0], torch.cat([*hs, h[: boundary - pos]]))
+        else:
+            h, _ = model.forward(block, state)
+            if boundary and pos + len(block) == boundary:
+                model.prefix.remember(ids[:boundary], state, torch.cat([*hs, h]))
         hs.append(h)
         stats["prefilled"] += len(h)
         stats["prefill_tps"] = (stats["prefilled"] - offset) / (time.perf_counter() - start)
@@ -197,6 +228,15 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
     stats["prefix_bytes"] = model.prefix.total
     torch.cuda.current_stream().synchronize()
     stats["prefill_seconds"] = time.perf_counter() - start
+    stats.update(
+        prefill_wait_s=stats["host_wait_s"],
+        prefill_bytes=stats["read_bytes"],
+        prefill_records=stats["reads"],
+        prefill_hits=stats["cache_hits"],
+        prefill_ram_hits=stats["ram_hits"],
+        prefill_routes=stats["routes"],
+        prefill_scratch_groups=stats["scratch_groups"],
+    )
     stats["prefill_tps"] = (len(ids) - offset) / max(stats["prefill_seconds"], 1e-6)
     stats["phase"] = "decode"
     tok = model.tokenizer.instruct_tokenizer.tokenizer

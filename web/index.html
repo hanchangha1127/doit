@@ -93,6 +93,7 @@
     <div class="between"><span>Host cache hits</span><b id="ramHits">—</b></div>
     <div class="between" title="Includes reads served by the OS cache"><span id="readLabel">File reads</span><b id="read">—</b></div>
     <div class="between"><span>Grouped routes saved</span><b id="saved">—</b></div>
+    <div class="between" id="ppReadsRow" hidden title="Requested expert bytes before the first token. The OS may serve some requests from memory."><span>PP expert reads</span><b id="ppReads">—</b></div>
    </section>
    <section><h2>Session</h2>
     <div class="between"><span>Context window</span><b id="windowSize">—</b></div>
@@ -100,6 +101,7 @@
     <div class="between"><span>Main KV cache</span><b id="kvName">—</b></div>
     <div class="between"><span>MTP KV cache</span><b id="mtpKvName">—</b></div>
     <div class="between"><span>Reused prefix</span><b id="prefix">—</b></div>
+    <div class="between" id="ppWaitRow" hidden title="Wall time the CPU spent waiting for expert batches during prompt processing. This can overlap GPU work."><span>PP batch wait</span><b id="ppWait">—</b></div>
     <div class="between"><span id="mtpLabel">MTP3 accepted</span><b id="mtpCount">—</b></div>
     <div class="between" title="Output tokens per main model check, excluding the first token"><span>Tokens per check</span><b id="perCheck">—</b></div>
     <div class="between"><span>Thinking tokens</span><b id="thought">—</b></div>
