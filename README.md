@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs each preview from three native `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. A HIP kernel reads the original packed MXFP4 expert records directly. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
+doit runs each preview from three `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. HIP kernels read native MXFP4 and Nano Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
@@ -67,7 +67,7 @@ The web chat displays streamed thinking in a collapsible section and adds a copy
 | Thinking | High · Low, High and Max from the model, plus a local Off preset |
 | Sampling | Temperature 1.0 · Top P 1.0 · Min P 0.005 |
 | Attention | Native HIP FlashAttention for text and MTP attention · selectable PyTorch reference |
-| KV cache | Main layers use BF16 by default with scaled FP8 (E4M3FN) and packed FP4 (E2M1) options. MTP stays BF16. |
+| KV cache | Main and MTP each default to BF16. Each can independently use scaled FP8 (E4M3FN) or packed FP4 (E2M1). |
 | Multi-token prediction | On, MTP3 with up to three target-verified draft candidates |
 | Vision | Off, loaded on demand |
 | Generation length | Remaining context, EOS or user stop. API callers can set a smaller limit |
@@ -94,10 +94,10 @@ PP measures uncached prompt processing. TG measures generated tokens after the f
 
 ## Scope
 
-- The converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
-- The runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
+- The native converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
+- The native runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
 - The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
-- Flash text generation has been smoke-tested on a 64 GiB Windows APU. Flash vision and long-context quality have not been validated. Q3, Q2 and Q1 weight conversions are outside this release. Do not rename GGUF or safetensors files to `.dt`.
+- Flash text generation has been smoke-tested on a 64 GiB Windows APU. Flash vision and long-context quality have not been validated. Nano-only [Q profiles](docs/quant.md) compress routed FFNs and retain the original MXFP4 draft experts. Do not rename GGUF or safetensors files to `.dt`.
 
 ## License and attribution
 

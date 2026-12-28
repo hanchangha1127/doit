@@ -6,6 +6,7 @@ DEFAULTS = {
     "mtp": True,
     "mtp_depth": 3,
     "kv_bits": 16,
+    "mtp_kv_bits": 16,
     "flash_attention": True,
     "vision": False,
     "temperature": 1.0,

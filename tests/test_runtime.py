@@ -17,6 +17,7 @@ class RuntimeTests(unittest.TestCase):
                 mtp=True,
                 mtp_depth=3,
                 kv_bits=16,
+                mtp_kv_bits=16,
                 flash_attention=True,
                 thinking="high",
                 temperature=1.0,

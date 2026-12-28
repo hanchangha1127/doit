@@ -18,6 +18,8 @@ INCLUDE = (
     "tests/*.py",
     "doit_dt/*.py",
     "doit_dt/nano_source.json",
+    "doit_dt/nano_books.json",
+    "reports/nano-q*.json",
     "doit_dt/flash_source.json",
     "reports/flash-native.json",
     "reports/flash-prefill.json",

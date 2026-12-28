@@ -6,6 +6,10 @@ from pathlib import Path
 
 PROFILES = {
     "doit-nano": ("nano", "NemoChonk Nano", "95B", "NemoChonk-Nano-95B-A7B"),
+    **{
+        f"doit-nano-q{bits}": (f"nano-q{bits}", f"Nano Q{bits}", "95B", "NemoChonk-Nano-95B-A7B")
+        for bits in (3, 2, 1)
+    },
     "doit-flash": ("flash", "NemoChonk Flash", "422B", "NemoChonk-Flash-422B-A24B"),
 }
 
@@ -24,13 +28,14 @@ class Installation:
 
 def inspect_set(folder, model, expert_dir=None):
     prefix, label, size, arch = PROFILES[model]
+    prefix, _, q = prefix.partition("-q")
     manifest = json.loads(
         (Path(__file__).resolve().parents[1] / "doit_dt" / (prefix + "_source.json")).read_bytes()
     )
-    expected = hashlib.sha256((manifest["id"] + "@" + manifest["sha"]).encode()).digest()[:16]
-    profile = prefix + "-native-v1"
-    expected += hashlib.sha256(expected + profile.encode()).digest()[:16]
+    model_key = hashlib.sha256((manifest["id"] + "@" + manifest["sha"]).encode()).digest()[:16]
     for i, role in enumerate(("core", "experts", "vision"), 1):
+        profile = f"nano-q{q}-v1" if q and role == "experts" else prefix + "-native-v1"
+        expected = model_key + hashlib.sha256(model_key + profile.encode()).digest()[:16]
         path = (expert_dir if role == "experts" and expert_dir else folder) / (
             prefix + "-" + role + ".dt"
         )
@@ -60,15 +65,18 @@ def discover(folder, expert_dir=None, flash_dir=None):
     paths = {}
     # A custom directory can hold a renamed installation. Also discover its sibling.
     for model, (prefix, _, _, arch) in PROFILES.items():
-        default = folder.parent / (arch + "-Preview-DT-Native")
+        prefix, _, q = prefix.partition("-q")
+        default = folder.parent / (arch + "-Preview-DT-" + ("Q" + q if q else "Native"))
         preferred = flash_dir if prefix == "flash" and flash_dir else folder
-        p = preferred if (preferred / (prefix + "-core.dt")).is_file() else default
-        if not (p / (prefix + "-core.dt")).is_file():
-            continue
-        try:
-            paths[model] = inspect_set(p, model, expert_dir if p == folder else None)
-        except (ValueError, KeyError, OSError) as exc:
-            print(f"Skipping {prefix}: {exc}", flush=True)
+        for p in dict.fromkeys([preferred, default]):
+            if not (p / (prefix + "-core.dt")).is_file():
+                continue
+            try:
+                paths[model] = inspect_set(p, model, expert_dir if p == folder else None)
+                break
+            except (ValueError, KeyError, OSError) as exc:
+                if p == default:
+                    print(f"Skipping {model}: {exc}", flush=True)
     if not paths:
         raise ValueError("No complete, valid local DT installation found")
     return paths

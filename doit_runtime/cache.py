@@ -13,18 +13,38 @@ import psutil
 import torch
 from .memory import headroom
 
-from doit_dt.format import FLASH, STRIDE, LAYERS, PER_LAYER, MAIN_SLOTS, expert_offset, slot_of
+from doit_dt import _quant_bits
+from doit_dt.format import (
+    record_bytes,
+    FLASH,
+    STRIDE,
+    LAYERS,
+    PER_LAYER,
+    MAIN_SLOTS,
+    expert_offset,
+    slot_of,
+)
 from doit_dt.reader import Part
 from collections import OrderedDict
 
 GIB = 1024**3
+MAIN_STRIDE = record_bytes(_quant_bits)
+
+
+def stride(draft):
+    return STRIDE if draft else MAIN_STRIDE
+
+
+def staging(buf, draft):
+    # Native-sized ring storage can be reused without padding the DMA transfers.
+    return buf.view(-1)[: len(buf) * stride(draft)].view(len(buf), stride(draft))
 
 
 class ExpertCache:
     def __init__(self, folder, stats, capacity=128):
         if not 10 <= capacity <= 512:
             raise ValueError("expert slots per layer must be in [10,512]")
-        self.part = Part(folder, "experts")
+        self.part = Part(folder, "experts", _quant_bits)
         self.stats, self.capacity = stats, capacity
         self.pool = ThreadPoolExecutor(4, thread_name_prefix="dt-read")
         self.policy = "adaptive"
@@ -86,7 +106,11 @@ class ExpertCache:
         avail = psutil.virtual_memory().available
         reserve = (4.7 if vision else 6.3) * GIB
         budget = min(free - reserve, avail - 6 * GIB)
-        unit = STRIDE * len(keys)
+        unit = sum(stride(k[1]) for k in keys)
+        if mtp and self.auto and self.policy == "adaptive":
+            # Reserve the incremental cost of the larger Q4 draft bank exactly once.
+            unit = MAIN_STRIDE * len(keys)
+            budget -= PER_LAYER * (STRIDE - MAIN_STRIDE)
         cap = min(512, int(budget // unit))
         if cap < 24:
             raise MemoryError("Insufficient free GPU or system memory for a safe expert cache")
@@ -101,11 +125,13 @@ class ExpertCache:
                 for key in keys:
                     size = self.bank_sizes[key]
                     if (
-                        headroom(self.stats)[0] < size * STRIDE + 2.6 * GIB
+                        headroom(self.stats)[0] < size * stride(key[1]) + 2.6 * GIB
                         or psutil.virtual_memory().available < 5.8 * GIB
                     ):
                         break
-                    self.banks[key] = torch.empty((size, STRIDE), device="cuda", dtype=torch.uint8)
+                    self.banks[key] = torch.empty(
+                        (size, stride(key[1])), device="cuda", dtype=torch.uint8
+                    )
             except torch.cuda.OutOfMemoryError:
                 pass
             if len(self.banks) == len(keys):
@@ -117,17 +143,18 @@ class ExpertCache:
             self.capacity = min(self.capacity - 8, feasible - 5)
             if self.capacity < 24:
                 raise MemoryError("Insufficient graphics memory during preload")
+        allocated = sum(bank.numel() for bank in self.banks.values())
         self.stats.update(
             phase="warming",
             cache_slots=self.capacity,
             preloaded=0,
             ram_slots=0,
-            cache_capacity=unit * self.capacity,
+            cache_capacity=allocated,
             load_pct=0,
         )
         print(
             f"Preload: {self.capacity * len(keys)} slots, MTP {self.bank_sizes.get(DRAFT, 0)} first, "
-            f"{unit * self.capacity / GIB:.2f} GiB GPU expert budget",
+            f"{allocated / GIB:.2f} GiB GPU expert budget",
             flush=True,
         )
         tail = []
@@ -154,7 +181,7 @@ class ExpertCache:
             loaded += size
             self.stats.update(
                 preloaded=loaded,
-                cached_bytes=loaded * STRIDE,
+                cached_bytes=self.preload_bytes,
                 load_pct=int((k + 1) * 85 / len(keys)),
             )
             if (k + 1) % 5 == 0:
@@ -163,7 +190,7 @@ class ExpertCache:
         if self.auto:
             # Measured remaining OS memory already reflects GPU-shared allocations.
             self.ram_limit = min(
-                len(tail), max(0, int((psutil.virtual_memory().available - 6 * GIB) // STRIDE))
+                len(tail), max(0, int((psutil.virtual_memory().available - 6 * GIB) // MAIN_STRIDE))
             )
             host_ids = sorted(i for _, i in sorted(tail)[: self.ram_limit])
             for start in range(0, len(host_ids), 64):
@@ -171,7 +198,7 @@ class ExpertCache:
                     break
                 jobs = []
                 for slot in host_ids[start : start + 64]:
-                    b = self._host_record()
+                    b = self._host_record(stride(slot >= MAIN_SLOTS))
                     jobs.append((slot, b, self.pool.submit(self._read, slot, b.numpy())))
                 for slot, b, job in jobs:
                     job.result()
@@ -183,7 +210,7 @@ class ExpertCache:
         self.stats.update(
             load_pct=100,
             ram_slots=len(self.ram),
-            preload_bytes=self.preload_bytes + len(self.ram) * STRIDE,
+            preload_bytes=self.preload_bytes + sum(t.numel() for t in self.ram.values()),
             preloaded=len(self.ram) + self.capacity * len(keys),
             phase="idle",
         )
@@ -357,9 +384,9 @@ class ExpertCache:
         return retain
 
     @staticmethod
-    def _host_record():
+    def _host_record(size=STRIDE):
         # Separate VM regions can be returned immediately when vision or KV pages grow.
-        return torch.frombuffer(mmap.mmap(-1, STRIDE), dtype=torch.uint8)
+        return torch.frombuffer(mmap.mmap(-1, size), dtype=torch.uint8)
 
     def restore_capacity(self, mtp, vision):
         hist = json.loads(Path(__file__).with_name("warm.json").read_text())
@@ -391,7 +418,7 @@ class ExpertCache:
                 break
             jobs = []
             for slot in chosen[start : start + 48]:
-                b = self._host_record()
+                b = self._host_record(stride(slot >= MAIN_SLOTS))
                 jobs.append((slot, b, self.pool.submit(self._read, slot, b.numpy())))
             for slot, b, job in jobs:
                 job.result()
@@ -403,7 +430,7 @@ class ExpertCache:
     def _bulk(self, slots, bank):
         for start in range(0, len(slots), len(self.ring[0])):
             subset = slots[start : start + len(self.ring[0])]
-            stage = self.ring[0][: len(subset)]
+            stage = staging(self.ring[0], subset[0] >= MAIN_SLOTS)[: len(subset)]
             jobs = []
             i = 0
             while i < len(subset):
@@ -415,12 +442,13 @@ class ExpertCache:
             for job in jobs:
                 job.result()
             bank[start : start + len(subset)].copy_(stage)
-            self.preload_bytes += len(subset) * STRIDE
+            self.preload_bytes += stage.numel()
 
     def refresh_stats(self):
         count = sum(len(t) for t in self.tables.values())
         self.stats.update(
-            cached_bytes=count * STRIDE,
+            cached_bytes=sum(len(t) * stride(k[1]) for k, t in self.tables.items()),
+            ram_bytes=sum(t.numel() for t in self.ram.values()),
             ram_slots=len(self.ram),
             resident_records=count + len(self.ram),
             mtp_resident=len(self.tables.get(DRAFT, ())),
@@ -441,7 +469,7 @@ class ExpertCache:
 
     def reserve_host(self, gib):
         available = psutil.virtual_memory().available
-        for _ in range(min(len(self.ram), max(0, int((gib * GIB - available) // STRIDE)))):
+        for _ in range(min(len(self.ram), max(0, int((gib * GIB - available) // MAIN_STRIDE)))):
             self.pop_victim()
         self.ram_limit = len(self.ram)
 
@@ -452,7 +480,7 @@ class ExpertCache:
         self.last_pressure = now
         available = psutil.virtual_memory().available
         if available < 4 * GIB:
-            for _ in range(min(len(self.ram), int((5 * GIB - available) // STRIDE))):
+            for _ in range(min(len(self.ram), int((5 * GIB - available) // MAIN_STRIDE))):
                 self.pop_victim()
             self.ram_limit = len(self.ram)
         elif self.auto:
@@ -483,7 +511,7 @@ class ExpertCache:
         s["cache_hits"] += hits
         s["ram_hits"] += host
         s["reads"] += reads
-        s["read_bytes"] += reads * STRIDE
+        s["read_bytes"] += reads * stride(mtp)
         if mtp:
             s["mtp_routes"] += routes
             s["mtp_hits"] += hits
@@ -494,14 +522,14 @@ class ExpertCache:
             self.local.fp = self.part.path.open("rb", buffering=0)
             self.handles.append(self.local.fp)
         fp = self.local.fp
-        fp.seek(expert_offset(slot))
+        fp.seek(expert_offset(slot, _quant_bits))
         if fp.readinto(dst) != dst.nbytes:
             raise IOError(f"Incomplete expert record {slot}")
 
     def ensure(self, key):
         if key not in self.banks:
             size = self.bank_sizes.setdefault(key, self.capacity)
-            self.banks[key] = torch.empty((size, STRIDE), dtype=torch.uint8, device="cuda")
+            self.banks[key] = torch.empty((size, stride(key[1])), dtype=torch.uint8, device="cuda")
             self.tables[key] = Residency(size)
 
     def schedule(self, layer, ids, mtp):
@@ -524,14 +552,14 @@ class ExpertCache:
         )
         rows, missing, hits = lru.reserve(ids, self.policy)
         if missing:
-            self.stats["cached_bytes"] = sum(len(table) for table in self.tables.values()) * STRIDE
+            self.stats["cached_bytes"] = sum(len(t) * stride(k[1]) for k, t in self.tables.items())
         indices = torch.tensor(rows, dtype=torch.int32, device="cuda")
         if not missing:
             self.record_routes(mtp, len(ids), hits, 0, 0)
             return lambda: (bank, indices)
         ring_id = self.turn % len(self.ring)
         self.turn += 1
-        stage = self.ring[ring_id]
+        stage = staging(self.ring[ring_id], mtp)
         event = self.events[ring_id]
         if missing and event is not None:
             event.synchronize()
@@ -586,7 +614,7 @@ class ExpertCache:
                                 block = free.pop()
                             elif len(self.ram) < self.ram_limit:
                                 try:
-                                    block = self._host_record()
+                                    block = self._host_record(stride(mtp))
                                 except (OSError, MemoryError):
                                     self.ram_limit = len(self.ram)
                                     break
@@ -594,6 +622,9 @@ class ExpertCache:
                                 _, block = self.pop_victim()
                             else:
                                 break
+                            if block.numel() != stride(mtp):
+                                del block
+                                block = self._host_record(stride(mtp))
                             block.copy_(spill[i] if spill_ready is not None else bank[row])
                             self.ram[slot_of(layer, previous[row], mtp)] = block
                     for i in warm:

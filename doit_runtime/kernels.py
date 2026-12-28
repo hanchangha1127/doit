@@ -36,11 +36,51 @@ def runtime_libraries():
     return load("amdhip64", "libamdhip64.so*"), load("hiprtc", "libhiprtc.so*")
 
 
+def compile_hip(src, defines=()):
+    props = torch.cuda.get_device_properties(0)
+    arch = props.gcnArchName.split(":")[0]
+    if not arch.startswith(("gfx11", "gfx12")):
+        raise RuntimeError(f"Expected an RDNA wave32 device, found {arch}")
+    hip, rtc = runtime_libraries()
+
+    prog = P()
+    check(
+        rtc.hiprtcCreateProgram(c.byref(prog), src, b"mxfp4.hip", 0, None, None),
+        "hiprtcCreateProgram",
+    )
+    try:
+        args = [
+            b"--gpu-architecture=" + arch.encode(),
+            b"-O3",
+            *defines,
+        ]
+        status = rtc.hiprtcCompileProgram(prog, len(args), (c.c_char_p * len(args))(*args))
+        n = S()
+        if status:
+            rtc.hiprtcGetProgramLogSize(prog, c.byref(n))
+            msg = c.create_string_buffer(n.value + 1)
+            rtc.hiprtcGetProgramLog(prog, msg)
+            raise RuntimeError(msg.value.decode(errors="replace")[:1800])
+        check(rtc.hiprtcGetCodeSize(prog, c.byref(n)), "hiprtcGetCodeSize")
+        code = c.create_string_buffer(n.value)
+        check(rtc.hiprtcGetCode(prog, code), "hiprtcGetCode")
+    finally:
+        rtc.hiprtcDestroyProgram(c.byref(prog))
+    module = P()
+    check(hip.hipModuleLoadData(c.byref(module), code), "hipModuleLoadData")
+    hip.hipModuleLaunchKernel.argtypes = [P] + [c.c_uint] * 7 + [P, P, P]
+    return hip, module
+
+
 class Wave32:
-    def __init__(self):
+    def __init__(self, bits=None):
         # The worker selects its DT profile before constructing the kernels.
         # W1 and W2 row counts are the two output widths in the packed record.
-        from doit_dt.format import COMPONENTS, FLASH, STRIDE
+        from doit_dt.format import COMPONENTS, FLASH, STRIDE, record_bytes, palettes
+        from doit_dt import _quant_bits
+
+        bits = _quant_bits if bits is None else bits
+        self._main_stride = record_bytes(bits)
 
         self._hidden = COMPONENTS[0][1][0]
         self._latent = COMPONENTS[2][1][0]
@@ -48,46 +88,21 @@ class Wave32:
         self._gdp_heads = 40 if FLASH else 24
         self._mqa_heads = 32 if FLASH else 16
 
-        props = torch.cuda.get_device_properties(0)
-        arch = props.gcnArchName.split(":")[0]
-        if not arch.startswith(("gfx11", "gfx12")):
-            raise RuntimeError(f"Expected an RDNA wave32 device, found {arch}")
-        self.hip, rtc = runtime_libraries()
-        hip = self.hip
-        prog = P()
         src = b"\n".join(
             Path(__file__).with_name(name).read_bytes() for name in ("mxfp4.hip", "flash.hip")
         )
-        check(
-            rtc.hiprtcCreateProgram(c.byref(prog), src, b"mxfp4.hip", 0, None, None),
-            "hiprtcCreateProgram",
-        )
-        try:
-            args = [
-                b"--gpu-architecture=" + arch.encode(),
-                b"-O3",
-                f"-DDT_HIDDEN={self._hidden}".encode(),
-                f"-DDT_LATENT={self._latent}".encode(),
-                f"-DDT_STRIDE={self._stride}".encode(),
-                f"-DDT_PACKED_W={COMPONENTS[1][2]}".encode(),
-                f"-DDT_HALF={COMPONENTS[2][2]}".encode(),
-                f"-DDT_GDP_HEADS={self._gdp_heads}".encode(),
-                f"-DDT_MQA_HEADS={self._mqa_heads}".encode(),
-            ]
-            status = rtc.hiprtcCompileProgram(prog, len(args), (c.c_char_p * len(args))(*args))
-            n = S()
-            if status:
-                rtc.hiprtcGetProgramLogSize(prog, c.byref(n))
-                msg = c.create_string_buffer(n.value + 1)
-                rtc.hiprtcGetProgramLog(prog, msg)
-                raise RuntimeError(msg.value.decode(errors="replace")[:1800])
-            check(rtc.hiprtcGetCodeSize(prog, c.byref(n)), "hiprtcGetCodeSize")
-            code = c.create_string_buffer(n.value)
-            check(rtc.hiprtcGetCode(prog, code), "hiprtcGetCode")
-        finally:
-            rtc.hiprtcDestroyProgram(c.byref(prog))
-        self.module, self.fn = P(), P()
-        check(hip.hipModuleLoadData(c.byref(self.module), code), "hipModuleLoadData")
+        defines = [
+            f"-DDT_HIDDEN={self._hidden}".encode(),
+            f"-DDT_LATENT={self._latent}".encode(),
+            f"-DDT_STRIDE={self._stride}".encode(),
+            f"-DDT_PACKED_W={COMPONENTS[1][2]}".encode(),
+            f"-DDT_HALF={COMPONENTS[2][2]}".encode(),
+            f"-DDT_GDP_HEADS={self._gdp_heads}".encode(),
+            f"-DDT_MQA_HEADS={self._mqa_heads}".encode(),
+        ]
+        hip, self.module = compile_hip(src, defines)
+        self.hip = hip
+        self.fn = P()
         check(
             hip.hipModuleGetFunction(c.byref(self.fn), self.module, b"expert_linear"),
             "hipModuleGetFunction",
@@ -101,16 +116,31 @@ class Wave32:
         self.pack_fn = P()
         check(hip.hipModuleGetFunction(c.byref(self.pack_fn), self.module, b"pack_fp_kv"), "pack_fp_kv")
         self.flash_fns = {}
-        for bits in (16, 8, 4):
+        for kv_bits in (16, 8, 4):
             fn = P()
-            check(hip.hipModuleGetFunction(c.byref(fn), self.module, f"flash_{bits}".encode()), "flash")
-            self.flash_fns[bits] = fn
+            check(
+                hip.hipModuleGetFunction(c.byref(fn), self.module, f"flash_{kv_bits}".encode()), "flash"
+            )
+            self.flash_fns[kv_bits] = fn
         self.four_fn = P()
         check(
             hip.hipModuleGetFunction(c.byref(self.four_fn), self.module, b"expert_four"), "expert_four"
         )
         check(hip.hipModuleGetFunction(c.byref(self.gdp_fn), self.module, b"gdp_batch"), "gdp_batch")
-        hip.hipModuleLaunchKernel.argtypes = [P] + [c.c_uint] * 7 + [P, P, P]
+        self.expert_fns = {STRIDE: (self.fn, self.four_fn)}
+        if bits:
+            values = ",".join(f"{v:.6f}f" for row in palettes(bits) for v in row)
+            book = ("__device__ __constant__ float dt_book[] = {" + values + "};\n").encode()
+            _, self.quant_module = compile_hip(
+                book + Path(__file__).with_name("mxfp4.hip").read_bytes(),
+                [*defines, f"-DDT_BITS={bits}".encode()],
+            )
+            kernels = (P(), P())
+            for ptr, name in zip(kernels, (b"expert_linear", b"expert_four")):
+                check(
+                    hip.hipModuleGetFunction(c.byref(ptr), self.quant_module, name), "quantized expert"
+                )
+            self.expert_fns[self._main_stride] = kernels
 
     def pack_kv(self, k, v, bits):
         from .kv import width
@@ -300,7 +330,7 @@ class Wave32:
             or not 0 < count < 65536
             or bank.dtype != torch.uint8
             or bank.ndim != 2
-            or bank.shape[1] != self._stride
+            or bank.shape[1] not in self.expert_fns
             or slots.dtype != torch.int32
             or not all(t.is_cuda and t.is_contiguous() for t in (x, bank, slots))
         ):
@@ -313,7 +343,7 @@ class Wave32:
             ptrs = (P * len(params))(*(c.addressof(p) for p in params))
             check(
                 self.hip.hipModuleLaunchKernel(
-                    self.four_fn if packed_spans else self.fn,
+                    self.expert_fns[bank.shape[1]][int(packed_spans)],
                     width // 8,
                     len(slots) if packed_spans else count,
                     1,

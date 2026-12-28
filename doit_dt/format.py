@@ -179,20 +179,75 @@ def expert_names(slot):
     return [f"{key}.{layer}.experts.{expert}.{name}" for name, _, _ in COMPONENTS]
 
 
-def expert_offset(slot):
+def quant_profile(bits):
+    require(not FLASH and type(bits) is int and bits in (1, 2, 3), "Expected Nano Q1, Q2 or Q3")
+    return f"nano-q{bits}-v1"
+
+
+def palettes(bits):
+    quant_profile(bits)
+    return json.loads(Path(__file__).with_name("nano_books.json").read_bytes())[str(bits)]
+
+
+def record_bytes(bits=0):
+    if not bits:
+        return STRIDE
+    quant_profile(bits)
+    n = COMPONENTS[1][2] * 2
+    return 2 * (n * bits // 8 + n // (4 << bits) + n // 32)
+
+
+def expert_offset(slot, bits=0):
     if not 0 <= slot < SLOTS:
         raise IndexError(slot)
-    return DATA + slot * STRIDE
+    return DATA + min(slot, MAIN_SLOTS) * record_bytes(bits) + max(0, slot - MAIN_SLOTS) * STRIDE
 
 
-def descriptor(slot, digest):
+def descriptor(slot, digest, bits=0):
     layer, expert, mtp = slot_info(slot)
     return RECORD.pack(
-        expert_offset(slot), STRIDE, layer, expert, int(mtp), MXFP4_NATIVE, slot, 0, digest
+        expert_offset(slot, bits),
+        STRIDE if mtp else record_bytes(bits),
+        layer,
+        expert,
+        int(mtp),
+        (10 + bits if bits and not mtp else MXFP4_NATIVE),
+        slot,
+        0,
+        digest,
     )
 
 
-def expert_meta():
+def expert_meta(bits=0):
+    if bits:
+        base = expert_meta()
+        n = COMPONENTS[1][2] * 2
+        return dict(
+            base,
+            profile=quant_profile(bits),
+            layout="nano-palette-mixed",
+            main_bits=bits,
+            main_stride=record_bytes(bits),
+            palette_group=2 << bits,
+            palettes=palettes(bits),
+            components=[
+                dict(name=name, relative_offset=offset, nbytes=size)
+                for half, key in enumerate(("w1", "w2"))
+                for name, offset, size in (
+                    (key + ".indices", half * record_bytes(bits) // 2, n * bits // 8),
+                    (
+                        key + ".palettes",
+                        half * record_bytes(bits) // 2 + n * bits // 8,
+                        n // (4 << bits),
+                    ),
+                    (key + ".weight_scale", (half + 1) * record_bytes(bits) // 2 - n // 32, n // 32),
+                )
+            ],
+            mtp_offset=expert_offset(MAIN_SLOTS, bits),
+            mtp_components=base["components"],
+            mtp_stride=STRIDE,
+            mtp_layout=base["layout"],
+        )
     return dict(
         BASE,
         part="experts",
@@ -213,7 +268,7 @@ def expert_meta():
     )
 
 
-def make_prefix(part, meta, file_size, count, data_digest, table=b""):
+def make_prefix(part, meta, file_size, count, data_digest, table=b"", bits=0):
     raw = json.dumps(meta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
     expert = part == "experts"
     require(
@@ -234,15 +289,17 @@ def make_prefix(part, meta, file_size, count, data_digest, table=b""):
         1,
         0,
         PARTS[part],
-        MXFP4_NATIVE if expert else TENSOR_NATIVE,
+        (10 + bits if bits else MXFP4_NATIVE) if expert else TENSOR_NATIVE,
         MODEL,
-        BUILD,
+        hashlib.sha256(MODEL + quant_profile(bits).encode()).digest()[:16]
+        if expert and bits
+        else BUILD,
         file_size,
         len(raw),
         DATA,
         file_size - DATA,
         count,
-        STRIDE if expert else 0,
+        record_bytes(bits) if expert else 0,
         hashlib.sha256(buf[HEADER_SIZE:]).digest(),
         data_digest,
     )
@@ -250,12 +307,14 @@ def make_prefix(part, meta, file_size, count, data_digest, table=b""):
     return buf
 
 
-def decode_prefix(buf, part, file_size):
+def decode_prefix(buf, part, file_size, bits=0):
     require(len(buf) == DATA, f"{part}: truncated file prefix")
     require(
         hashlib.sha256(buf[: HEADER_SIZE - 32]).digest() == buf[HEADER_SIZE - 32 : HEADER_SIZE],
         f"{part}: header checksum mismatch",
     )
+    require(not bits or part == "experts", "Only expert files support quantization")
+    profile = quant_profile(bits) if bits else PROFILE
     fields = HEADER.unpack_from(buf)
     (
         magic,
@@ -276,11 +335,17 @@ def decode_prefix(buf, part, file_size):
     ) = fields
     expert = part == "experts"
     require(
-        (magic, major, minor, part_id, model, build) == (MAGIC, 1, 0, PARTS[part], MODEL, BUILD),
+        (magic, major, minor, part_id, model, build)
+        == (MAGIC, 1, 0, PARTS[part], MODEL, hashlib.sha256(MODEL + profile.encode()).digest()[:16]),
         f"{part}: wrong version, model, profile or role",
     )
     require(
-        (codec, stride) == ((MXFP4_NATIVE, STRIDE) if expert else (TENSOR_NATIVE, 0)),
+        (codec, stride)
+        == (
+            ((10 + bits if bits else MXFP4_NATIVE), record_bytes(bits))
+            if expert
+            else (TENSOR_NATIVE, 0)
+        ),
         f"{part}: unsupported codec or stride",
     )
     require(
@@ -292,24 +357,28 @@ def decode_prefix(buf, part, file_size):
     require(hashlib.sha256(buf[HEADER_SIZE:]).digest() == index_sha, f"{part}: index checksum mismatch")
     meta = json.loads(buf[HEADER_SIZE : HEADER_SIZE + n])
     require(
-        meta.get("part") == part and all(meta.get(k) == v for k, v in BASE.items()),
+        meta.get("part") == part
+        and all(meta.get(k) == v for k, v in dict(BASE, profile=profile).items()),
         f"{part}: wrong metadata",
     )
     table = buf[TABLE : TABLE + SLOTS * RECORD.size] if expert else b""
     if expert:
         require(
-            count == SLOTS and nb == SLOTS * STRIDE and meta == expert_meta(),
+            count == SLOTS
+            and nb == MAIN_SLOTS * record_bytes(bits) + PER_LAYER * STRIDE
+            and meta == expert_meta(bits),
             "Invalid expert dimensions",
         )
         for slot, values in enumerate(RECORD.iter_unpack(table)):
             require(
-                descriptor(slot, values[-1]) == table[slot * RECORD.size : (slot + 1) * RECORD.size],
+                descriptor(slot, values[-1], bits)
+                == table[slot * RECORD.size : (slot + 1) * RECORD.size],
                 f"Incorrect descriptor for expert slot {slot}",
             )
     else:
         require(count == len(meta["tensors"]), f"{part}: incorrect number of tensors")
     require(
-        make_prefix(part, meta, file_size, count, payload_sha, table) == buf,
+        make_prefix(part, meta, file_size, count, payload_sha, table, bits) == buf,
         f"{part}: noncanonical metadata or reserved fields",
     )
     return meta, table, payload_sha

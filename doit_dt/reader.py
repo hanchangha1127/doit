@@ -4,18 +4,29 @@ import hashlib
 import os
 from pathlib import Path
 
-from .format import DATA, RECORD, STRIDE, decode_prefix, expert_offset, filename, require, slot_of
+from .format import (
+    DATA,
+    RECORD,
+    STRIDE,
+    record_bytes,
+    decode_prefix,
+    expert_offset,
+    filename,
+    require,
+    slot_of,
+)
 
 
 class Part:
-    def __init__(self, directory, part):
+    def __init__(self, directory, part, bits=0):
+        self.bits = bits
         self.role = part
         self.path = Path(directory) / filename(part)
         self.fp = self.path.open("rb", buffering=0)
         try:
             self.size = os.fstat(self.fp.fileno()).st_size
             self.prefix = self.fp.read(DATA)
-            self.meta, self.table, self.payload_hash = decode_prefix(self.prefix, part, self.size)
+            self.meta, self.table, self.payload_hash = decode_prefix(self.prefix, part, self.size, bits)
             for group in ("tensors", "assets"):
                 for key, desc in self.meta.get(group, {}).items():
                     off, nb = desc["offset"], desc["nbytes"]
@@ -57,7 +68,14 @@ class Part:
                 groups[-1].append(slot)
             else:
                 groups.append([slot])
-        return [(expert_offset(g[0]), len(g) * STRIDE, tuple(g)) for g in groups]
+        return [
+            (
+                expert_offset(g[0], self.bits),
+                len(g) * (STRIDE if mtp else record_bytes(self.bits)),
+                tuple(g),
+            )
+            for g in groups
+        ]
 
     def read_into(self, offset, buffer):
         view = memoryview(buffer).cast("B")
@@ -75,7 +93,7 @@ class Part:
     def expert(self, layer, expert, mtp=False):
         require(self.role == "experts", "Not an expert container")
         slot = slot_of(layer, expert, mtp)
-        block = bytearray(STRIDE)
-        self.read_into(expert_offset(slot), block)
+        block = bytearray(STRIDE if mtp else record_bytes(self.bits))
+        self.read_into(expert_offset(slot, self.bits), block)
         require(hashlib.sha256(block).digest() == self.digest(slot), f"Bad expert: {slot}")
         return block

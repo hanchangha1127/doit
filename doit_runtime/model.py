@@ -264,13 +264,18 @@ class Decoder:
             self.blocks.append((i, kind, mode, w))
         self.cache = ExpertCache(expert_dir or folder, stats, capacity)
         if expert_dir and Path(expert_dir).resolve() != self.folder.resolve():
-            with Part(self.folder, "experts") as original:
+            with Part(self.folder, "experts", self.cache.part.bits) as original:
                 if self.cache.part.prefix != original.prefix:
                     self.cache.close()
                     raise ValueError("Expert file has a different index or payload hash")
-        self.stats.update(load_pct=100, cache_slots=capacity, gpu_total=torch.cuda.mem_get_info()[1])
+        self.stats.update(
+            load_pct=100,
+            cache_slots=capacity,
+            gpu_total=torch.cuda.mem_get_info()[1],
+            dt_profile=self.cache.part.meta["profile"],
+        )
 
-    def options(self, mtp=True, vision=False, kv_bits=16, flash_attention=True):
+    def options(self, mtp=True, vision=False, kv_bits=16, flash_attention=True, mtp_kv_bits=16):
         if not vision:
             self.vision = None
         if not mtp:
@@ -286,12 +291,15 @@ class Decoder:
             with Part(self.folder, "vision") as part:
                 self.vision = load_tensors(part, "vision")
         self.stats.update(mtp_loaded=self.mtp is not None, vision_loaded=self.vision is not None)
-        self.configure_attention(kv_bits, flash_attention)
+        self.configure_attention(kv_bits, flash_attention, mtp_kv_bits)
 
-    def configure_attention(self, bits, flash):
-        if bits not in KV_BITS or type(flash) is not bool:
+    def configure_attention(self, bits, flash, mtp_bits=16):
+        if (
+            any(type(b) is not int or b not in KV_BITS for b in (bits, mtp_bits))
+            or type(flash) is not bool
+        ):
             raise ValueError("Invalid attention format")
-        config = (bits, flash, self.mtp is not None)
+        config = (bits, flash, mtp_bits if self.mtp is not None else None)
         if self.attention_config == config:
             return
         # Both changed quantization and changed reduction order can alter cached hidden states.
@@ -300,7 +308,7 @@ class Decoder:
         if self.mtp is not None:
             contexts.append(self.mtp)
         for w in contexts:
-            w["_kv_bits"] = 16 if w is self.mtp else bits
+            w["_kv_bits"] = mtp_bits if w is self.mtp else bits
             w["_kv_pack"] = self.kernel.pack_kv if flash else None
             w["_flash"] = self.kernel.flash if flash else None
         self.attention_config = config
@@ -308,9 +316,10 @@ class Decoder:
             attention_backend="HIP FlashAttention" if flash else "PyTorch reference",
             kv_bits=bits,
             kv_format=FORMATS[bits],
-            mtp_kv_format="BF16" if self.mtp is not None else "Off",
-            mtp_kv_bits=16 if self.mtp is not None else None,
+            mtp_kv_format=FORMATS[mtp_bits] if self.mtp is not None else "Off",
+            mtp_kv_bits=mtp_bits if self.mtp is not None else None,
             kv_row_bytes=row_bytes(bits),
+            mtp_kv_row_bytes=row_bytes(mtp_bits) if self.mtp is not None else 0,
             kv_layers=len(contexts),
             kv_bytes_per_token=sum(row_bytes(w["_kv_bits"]) for w in contexts),
             prefix_bytes=0,

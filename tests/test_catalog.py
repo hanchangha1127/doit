@@ -25,7 +25,7 @@ class Catalog(unittest.TestCase):
     )
     def test_both_real_headers(self):
         catalog = discover(DEFAULT_FOLDER)
-        self.assertEqual(set(catalog), {"doit-flash", "doit-nano"})
+        self.assertTrue({"doit-flash", "doit-nano"} <= set(catalog))
         self.assertEqual(catalog["doit-flash"].size, "422B")
         self.assertNotEqual(catalog["doit-flash"].folder, catalog["doit-nano"].folder)
         self.assertNotIn("folder", catalog["doit-flash"].public())

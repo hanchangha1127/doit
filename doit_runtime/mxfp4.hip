@@ -8,6 +8,39 @@ static_assert(DT_PACKED_W == DT_HIDDEN * DT_LATENT / 2 &&
 __device__ __constant__ float decode4[16] = {
   0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f,-0.f,-.5f,-1.f,-1.5f,-2.f,-3.f,-4.f,-6.f
 };
+// Each lane decodes eight weights into registers. Q indices and palette
+// selectors are independent streams. Row widths are multiples of 32.
+#if DT_BITS
+constexpr int N = DT_HIDDEN * DT_LATENT;
+constexpr int C = N * DT_BITS / 8, G = 2 << DT_BITS;
+constexpr int Q_HALF = C + N / (2*G) + N / 32;
+#else
+constexpr int Q_HALF = DT_HALF;
+#endif
+
+__device__ __forceinline__ void load8(const unsigned char *rec, int unit, float *w) {
+#if DT_BITS
+  const unsigned char *p = rec + unit*DT_BITS;
+  unsigned codes = 0;
+  #pragma unroll
+  for (int i=0; i<DT_BITS; ++i) codes |= unsigned(p[i]) << (i*8);
+  #pragma unroll
+  for (int t=0; t<8; ++t) {
+    int group = (unit*8+t)/G;
+    int id = (rec[C+group/2] >> (4*(group%2))) & 15;
+    w[t] = dt_book[(id<<DT_BITS) + (codes & ((1<<DT_BITS)-1))];
+    codes >>= DT_BITS;
+  }
+#else
+  unsigned b = ((const unsigned*)rec)[unit];
+  #pragma unroll
+  for(int t=0;t<8;++t) {
+    w[t] = decode4[b & 15u];
+    b >>= 4;
+  }
+#endif
+}
+
 extern "C" __global__ void expert_linear(
   const unsigned char* bank, const int* slots, const float* x, float* y, int mode) {
   const int second = mode & 1;
@@ -16,18 +49,17 @@ extern "C" __global__ void expert_linear(
   const int pair = blockIdx.y;
   const int k = second ? DT_HIDDEN : DT_LATENT;
   const int width = second ? DT_LATENT : DT_HIDDEN;
-  const unsigned char* rec = bank + (long long)slots[pair]*DT_STRIDE + (second ? DT_HALF : 0);
-  const unsigned* words = (const unsigned*)(rec + row*(k/2));
-  const unsigned char* sc = rec + DT_PACKED_W + row*(k/32);
+  const unsigned char* rec = bank + (long long)slots[pair]*(2*Q_HALF) + (second ? Q_HALF : 0);
+  const unsigned char* sc = rec + Q_HALF - DT_HIDDEN*DT_LATENT/32 + row*(k/32);
   const float* v = x + (mode ? pair : pair/10)*k;
   float sum = 0;
   for (int j=lane; j<k/8; j+=32) {
-    unsigned b = words[j];
+    float w[8];
+    load8(rec, row*(k/8)+j, w);
     float local = 0;
     #pragma unroll
     for(int t=0;t<8;t++) {
-      local = __builtin_fmaf(v[j*8+t], decode4[b & 15u], local);
-      b >>= 4;
+      local = __builtin_fmaf(v[j*8+t], w[t], local);
     }
     int e = sc[j/4];
     float scale = e ? __uint_as_float((unsigned)e << 23) : 0x1.0p-127f;
@@ -54,17 +86,16 @@ extern "C" __global__ void expert_four(
   int start=span[1], count=span[2];
   const int k = second ? DT_HIDDEN : DT_LATENT;
   const int width = second ? DT_LATENT : DT_HIDDEN;
-  const unsigned char* rec = bank + (long long)span[0]*DT_STRIDE + (second ? DT_HALF : 0);
-  const unsigned* words = (const unsigned*)(rec + row*(k/2));
-  const unsigned char* sc = rec + DT_PACKED_W + row*(k/32);
+  const unsigned char* rec = bank + (long long)span[0]*(2*Q_HALF) + (second ? Q_HALF : 0);
+  const unsigned char* sc = rec + Q_HALF - DT_HIDDEN*DT_LATENT/32 + row*(k/32);
   float sums[4]={0,0,0,0};
   for(int j=lane; j<k/8; j+=32){
-    unsigned b=words[j];
+    float w[8];
+    load8(rec, row*(k/8)+j, w);
     float sub[4]={0,0,0,0};
     #pragma unroll
     for(int t=0;t<8;t++){
-      float a=decode4[b & 15u];
-      b>>=4;
+      float a=w[t];
       #pragma unroll
       for(int r=0;r<4;r++){
         if(r<count) sub[r]=__builtin_fmaf(x[(start+r)*k+j*8+t],a,sub[r]);

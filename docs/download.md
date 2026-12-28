@@ -6,6 +6,8 @@ Looking for **Flash**? See the [Flash format, download and verification guide](f
 
 The supported source is Mistral's public Nano preview. Check the [license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) before using the model. The repository contains the converter, tokenizer integration and runtime. Weights are fetched separately from the official revision.
 
+See [Nano Q3, Q2 and Q1](quant.md) for smaller routed experts, installation and verification. The commands below use the native files.
+
 ## Preconverted Nano
 
 [Download all three files on Hugging Face](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native/tree/main) or use the official Hugging Face CLI from the project root.

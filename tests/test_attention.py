@@ -21,6 +21,8 @@ class KVTests(unittest.TestCase):
         for k in (False, 0, 2, 3, 4.0, 8.0, 32, "8"):
             with self.assertRaises(ValueError):
                 options({"kv_bits": k}, DEFAULTS)
+            with self.assertRaises(ValueError):
+                options({"mtp_kv_bits": k}, DEFAULTS)
 
     def test_pack_shape_and_error(self):
         torch.manual_seed(8)
@@ -34,7 +36,7 @@ class KVTests(unittest.TestCase):
             self.assertLessEqual(float((a - c).float().square().mean().sqrt()), bound)
             self.assertTrue(torch.isfinite(c).all())
 
-    def test_mtp_forced_bf16(self):
+    def test_mtp_independent_kv(self):
         model = SimpleNamespace(
             blocks=[(i, "*", "E", {}) for i in range(8)],
             mtp={},
@@ -47,6 +49,20 @@ class KVTests(unittest.TestCase):
             self.assertTrue(all(w["_kv_bits"] == bits for _, _, _, w in model.blocks))
             self.assertEqual(model.mtp["_kv_bits"], 16)
             self.assertEqual(model.stats["kv_bytes_per_token"], 8 * row_bytes(bits) + 1024)
+            for draft in (8, 4, 16):
+                prev = model.prefix
+                cfg = options({"kv_bits": bits, "mtp_kv_bits": draft}, DEFAULTS)
+                Nano.configure_attention(model, cfg["kv_bits"], True, cfg["mtp_kv_bits"])
+                self.assertIsNot(prev, model.prefix)
+                self.assertEqual(model.mtp["_kv_bits"], draft)
+                self.assertEqual(
+                    model.stats["kv_bytes_per_token"], 8 * row_bytes(bits) + row_bytes(draft)
+                )
+                self.assertTrue(all(w["_kv_bits"] == bits for _, _, _, w in model.blocks))
+        model.mtp = None
+        Nano.configure_attention(model, 16, False, 4)
+        self.assertEqual(model.stats["mtp_kv_format"], "Off")
+        self.assertEqual(model.stats["kv_bytes_per_token"], 8 * 1024)
 
     def test_float_formats(self):
         vals = torch.arange(256, dtype=torch.uint8)

@@ -1,0 +1,26 @@
+{
+  "profile": "nano-q3-v1",
+  "source_experts_sha256": "56ca5a0ab326d669755e1670a52bf018ed9977b47227675c2c4f742f306ccc44",
+  "main_slots": 14336,
+  "main_bits": 3,
+  "main_record_bytes": 2752512,
+  "main_bits_including_metadata": 3.5,
+  "mtp_slots": 512,
+  "mtp_format": "MXFP4",
+  "mtp_record_bytes": 3342336,
+  "files": {
+    "nano-experts.dt": {
+      "size": 41172336640,
+      "sha256": "cee16cee9e40f46231cca0df8f032acd61f77ed0af2da48e01fd64453fbbad5c"
+    },
+    "nano-core.dt": {
+      "size": 10365960192,
+      "sha256": "201c99715b4492311963ca365540565f9a473135cc3008603450b94e7f86027f"
+    },
+    "nano-vision.dt": {
+      "size": 3340304384,
+      "sha256": "5da2e08969f3db53bef9d89cf5f0ddd4059ef15fcd31f1922dc68d266dfbabfc"
+    }
+  },
+  "mtp_payload_sha256": "33270ef2c34be0e8a695e1f540c20dbe6a15d8737c5714fbcb6c89651922b6af"
+}

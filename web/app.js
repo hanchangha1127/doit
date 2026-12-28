@@ -3,7 +3,7 @@ const $ = id=>document.getElementById(id);
 let last, running=false, configuring=false, pendingImage="", turns=[], toastTimer, tracking={ppChart:[],chart:[],gpuChart:[]};
 let model=null, modelRequest=null, menuKey="", pollId=0, polling=false;
 const labels={thinking:"Thinking",idle:"Ready",loading:"Loading",warming:"Preloading",configuring:"Applying settings",encoding:"Encoding",prefill:"Processing prompt",vision:"Encoding image",decode:"Generating",unloaded:"Unloaded",unloading:"Unloading",error:"Error"};
-const keys=["mtp","mtp_depth","vision","temperature","context","thinking","min_p","top_p","kv_bits","flash_attention"];
+const keys=["mtp","mtp_depth","vision","temperature","context","thinking","min_p","top_p","kv_bits","mtp_kv_bits","flash_attention"];
 const gb=n=>((n||0)/2**30).toFixed(1);
 function toast(s){
   $("toast").textContent=s;$("toast").hidden=false;clearTimeout(toastTimer);
@@ -13,7 +13,7 @@ function icon(id){return '<svg><use href="#'+id+'"/></svg>'}
 function copy(s){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>toast(s))}
 $("apiText").textContent=location.host+"/v1";
 $("api").onclick=()=>copy(location.origin+"/v1");
-const shortName=m=>m.id==="doit-flash"?"Flash":"Nano";
+const shortName=m=>m.id==="doit-flash"?"Flash":/^doit-nano-q[123]$/.test(m.id)?"Nano "+m.id.slice(-2).toUpperCase():"Nano";
 const changing=d=>["loading","warming","unloading","configuring"].includes(d?.phase);
 function locked(){return !last||!!modelRequest||running||configuring||last.busy||changing(last)}
 function title(){
@@ -125,10 +125,11 @@ function update(){
  $("power").disabled=blocked||(!ready&&!last?.models?.some(m=>m.id===model.id));
  for(const button of $("modelLoads").children)button.disabled=blocked;
  keys.forEach(k=>$(k).disabled=blocked);
+ $("mtp_kv_bits").disabled=blocked||!$("mtp").checked;
  $("mtp_depth").disabled=blocked||!$("mtp").checked||!last?.settings?.mtp_depth;
 }
 function showState(state,info,ready){
- $("status").textContent=state+(ready?" · HIP · Native MXFP4":"");
+ $("status").textContent=state+(ready?" · HIP · "+(model?.id.includes("-q")?"MXFP4 MTP":"Native MXFP4"):"");
  $("statusDot").className=ready?"ok":"";
  $("badge").classList.toggle("ready",ready);
  $("badge").textContent=state;

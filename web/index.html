@@ -117,10 +117,10 @@
  <label class="between">Context window <select id="context"><option value="16384">16K</option><option value="32768">32K</option><option value="65536">64K</option><option value="131072" selected>128K</option><option value="262144">256K</option><option value="524288">512K</option><option value="1048576">1M</option></select></label>
  <label class="between">MTP <input type="checkbox" role="switch" id="mtp" checked></label>
  <label class="between">Draft depth <select id="mtp_depth" aria-label="MTP draft depth"><option value="1">MTP1</option><option value="2">MTP2</option><option value="3" selected>MTP3</option></select></label>
- <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
- <div class="between sub"><span>MTP KV cache</span><b>BF16</b></div>
+ <label class="between">MTP KV cache <select id="mtp_kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
  <label class="between">FlashAttention <input type="checkbox" role="switch" id="flash_attention" checked></label>
  <label class="between">Main KV cache <select id="kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
+ <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
  <hr>
  <label class="between">Temperature <input type="number" min="0" max="2" step="0.01" value="1" id="temperature"></label>
  <label class="between">Top P <input type="number" min="0.001" max="1" step="0.001" value="1" id="top_p"></label>

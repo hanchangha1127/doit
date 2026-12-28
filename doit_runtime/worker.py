@@ -13,9 +13,10 @@ def _worker(conn, stop, args, variant):
     import signal
     import doit_dt
 
-    if variant not in ("nano", "flash"):
+    if variant not in ("nano", "flash", "nano-q3", "nano-q2", "nano-q1"):
         raise ValueError("Unrecognized model variant")
-    doit_dt._variant = variant
+    doit_dt._variant, _, suffix = variant.partition("-q")
+    doit_dt._quant_bits = int(suffix or 0)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     stats = dict.fromkeys(STATS, 0)

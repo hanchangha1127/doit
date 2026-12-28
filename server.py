@@ -42,8 +42,9 @@ def options(requested, current):
         raise ValueError("mtp and vision must be boolean")
     if type(cfg["mtp_depth"]) is not int or not 1 <= cfg["mtp_depth"] <= 3:
         raise ValueError("mtp_depth must be 1, 2 or 3")
-    if type(cfg["kv_bits"]) is not int or cfg["kv_bits"] not in KV_BITS:
-        raise ValueError("kv_bits must be 16, 8 or 4")
+    for key in ("kv_bits", "mtp_kv_bits"):
+        if type(cfg[key]) is not int or cfg[key] not in KV_BITS:
+            raise ValueError(f"{key} must be 16, 8 or 4")
     if type(cfg["flash_attention"]) is not bool:
         raise ValueError("flash_attention must be boolean")
     if type(cfg["context"]) is not int or cfg["context"] not in CONTEXTS:
