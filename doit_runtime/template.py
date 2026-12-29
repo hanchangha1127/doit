@@ -5,6 +5,7 @@ The on-disk format is raw tensors with fixed expected shapes, not executable pic
 """
 
 import hashlib
+from functools import partial
 import json
 import math
 import os
@@ -31,6 +32,17 @@ def prologue(tokenizer, effort):
     if tokens[-2:] != [3, 4] or len(tokens) > 128:
         return []
     return tokens[:-1]
+
+
+def shared_prologue(tokenizer):
+    """Only cache tokens proven common to every empty, public chat template."""
+    variants = [prologue(tokenizer, mode) for mode in ("low", "high", "max")]
+    common = []
+    for tokens in zip(*variants):
+        if len(set(tokens)) != 1:
+            break
+        common.append(tokens[0])
+    return common
 
 
 def schema(pattern, n, bits):
@@ -119,6 +131,13 @@ def prime(model, settings, build=True):
         return
     path = ROOT / (key.hex() + ".bin")
     layout = list(schema(model.pattern, len(ids), bits))
+    common = shared_prologue(model.tokenizer)
+    fork = len(common) if common and len(common) < len(ids) and ids[:len(common)] == common else 0
+    shared = None
+    if fork:
+        shared_key = identity(model, common, bits, settings["flash_attention"])
+        shared_path = ROOT / (shared_key.hex() + ".bin")
+        shared_layout = list(schema(model.pattern, fork, bits))
     start = time.perf_counter()
     before = st["read_bytes"]
     st.update(
@@ -137,17 +156,48 @@ def prime(model, settings, build=True):
             st.update(template_source="not built", load_pct=100)
             return
         state = {}
-        h, _ = model.forward(model.embed(ids), state)
+        h, checkpoints = model.forward(model.embed(ids), state, cut=fork or None)
+        if fork:
+            shared = checkpoints[0], h[:fork]
         source = "built"
         try:
             write_snapshot(path, key, layout, state, h)
+            if shared:
+                write_snapshot(shared_path, shared_key, shared_layout, *shared)
         except (OSError, ValueError) as exc:
             print(f"Template saved only in memory: {exc}", flush=True)
             source = "memory"
     model.prefix.pin(ids, state, h)
+    # Keep only the loader (path, digest and tensor schema) for other modes.
+    # Neither request text nor live states are inputs to these disk snapshots.
+    for mode in ("low", "high", "max"):
+        other = prologue(model.tokenizer, mode)
+        if other and other != ids:
+            other_key = identity(model, other, bits, settings["flash_attention"])
+            other_path = ROOT / (other_key.hex() + ".bin")
+            if other_path.is_file():
+                other_layout = list(schema(model.pattern, len(other), bits))
+                model.prefix.register_template(
+                    other, partial(read_snapshot, other_path, other_key, other_layout, "cuda")
+                )
+    if fork:
+        model.prefix.register_template(
+            common, partial(read_snapshot, shared_path, shared_key, shared_layout, "cuda")
+        )
+    if fork and shared is None:
+        # Older snapshots may lack a common fork. Never force another model
+        # pass just to prime optional state for a different reasoning mode.
+        try:
+            shared = read_snapshot(shared_path, shared_key, shared_layout, "cuda")
+        except (OSError, ValueError):
+            pass
+    if shared:
+        model.prefix.remember(common, *shared)
     torch.cuda.current_stream().synchronize()
     st.update(
         template_tokens=len(ids),
+        template_shared_tokens=fork if shared else 0,
+        prefix_bytes=model.prefix.total,
         template_source=source,
         template_seconds=time.perf_counter() - start,
         template_bytes=st["read_bytes"] - before,

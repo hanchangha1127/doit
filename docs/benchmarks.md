@@ -1,6 +1,49 @@
-# Nano measurements
+# Runtime measurements
 
 These numbers describe this machine and workload. They do not predict another system's sustained throughput. The engine ran on Windows, Radeon 8060S (gfx1151), Ryzen AI MAX+ 395 and 64 GiB of shared memory. The initial model files were on a USB-connected FireCuda 520 SSD. A later run used an extra copy of the experts on an internal NVMe.
+
+## Prefill and prefix reuse
+
+The [Nano Native comparison](../reports/pp-runtime-native.json) measures two fresh processes per revision against `c92d2b7`. Each process ran six synthetic requests in the same order. Both revisions used the same verified NVMe expert copy, 240 GPU slots per bank including MTP, no private host cache, a 4,096-token tile cap, BF16 KV, MTP3, greedy sampling and Thinking Off. The OS file cache was left intact. The slot override makes this test repeatable. Normal operation still uses automatic placement.
+
+| Nano Native test | Previous mean | Updated mean | Change |
+| --- | ---: | ---: | ---: |
+| New 4,044-token document, PP | 200.48 tok/s | **311.14 tok/s** | +55.2% |
+| Same first request, TTFT | 20.19 s | **13.02 s** | −35.5% |
+| First 96-token explanation, TG | 8.62 tok/s | **8.91 tok/s** | +3.4% |
+| Repeated explanation, TG | 12.57 tok/s | **13.65 tok/s** | +8.6% |
+| Identical document after the explanation, TTFT | 18.39 s | **0.022 s** | 4,044 tokens reused |
+| Different question on the document, TTFT | 19.07 s | **0.789 s** | 4,029 tokens reused |
+| Different question, requested prefill bytes | 16.39 GB | **2.16 GB** | −86.8% |
+
+All six response hashes matched across all four processes. The document test checks a color lookup. The explanation test checks 96 generated tokens and repeatability. These checks cover the measured prompts only. Mean PP GPU activity on the first document was 75.8% before and 77.0% after. The results do not establish sustained 80% GPU utilization or performance on other hardware.
+
+**Reading the counters.** PP counts newly processed prompt tokens. With full reuse it reports zero. A changed question needed only 15 new tokens, so TTFT and requested bytes are more useful than PP for that row. TG excludes the first token. TTFT excludes model loading, which averaged 33.78 s before and 34.25 s after. Application read requests can hit the OS cache. Earlier Nano builds omitted grouped prefill waits, so a recorded zero in the baseline does not imply an idle disk.
+
+### How the runtime avoids repeated work
+
+- The HIP prompt kernel shares each activation load across four output rows and each decoded weight across up to eight routes. The first projection reads BF16 token rows directly. The second writes to the original route positions. The grouped fallback remains available for small groups and other layouts.
+- Preload alternates between two pinned buffers. Decode submits expert reads while the CPU prepares routing metadata. The adaptive policy weights prompt activity by the bank capacity and the number of distinct experts and routes. Large one-off scans have less influence on eviction.
+- MTP priming builds the draft KV and index without computing unused expert outputs. Replaying committed tokens computes a prediction for the final row only. Draft expert routes for the first retrieval fell from 40,460 to 30. All emitted tokens still come from target verification.
+- Nano and Flash each retain at most four live, image-free prefix snapshots. At request start the budget is capped at 384 MiB, one eighth of available host memory and one eighth of device headroom including existing snapshots, whichever is smallest. The limit does not reserve memory. Under byte pressure the engine favors recent checkpoints that save more recomputation, counting only the suffix if a matching earlier checkpoint remains. The maximum reusable length depends on the active KV precision, recurrent state, hidden width and layer count. Prompt snapshots retain committed rows of at most the first logical KV page. Later speculative writes cannot modify them. A changed document, different tokenization or eviction can reduce reuse to zero. The [Flash Q3 mixed-request check](flash.md#flash-q3-with-a-partially-resident-draft-bank) shows the effect of a short exchange between document requests.
+
+### KV movement and generation checks
+
+The [mixed KV gather test](../reports/pp-kv-gather.json) uses 17,408, 32,768 and 131,072 positions, with 1, 4 or 24 queries. The first page stays on the GPU. With several host pages the runtime transfers each selected host row once and restores duplicates on the GPU. Each of the 45 cases matched the original row values and ordering exactly. Each timing is the median of nine synchronized measurements. The median speedup across cases was **2.74× for BF16, 3.17× for FP8 and 2.46× for FP4**. These ratios apply only to gathering the selected keys and values.
+
+The [generation checks](../reports/pp-runtime-checks.json) include 12 Nano and six Flash short prompts across Q3, Q2 and Q1. The tiled Nano Q3 run also combined 1,024-token tiles, FP8 target KV and FP4 draft KV. For the Flash Native HTTP run and the cost of an uncached document, see [Flash prefill](flash.md#flash-prefill).
+
+### Reproduce locally
+
+Stop the server before running the direct benchmarks. Choose unused output paths. Set `--model-dir` for a custom DT folder or `--expert-dir` for a verified copy. Omit `--slots` to use automatic placement, or use `--no-prefix` to disable live snapshot admission. Use the same benchmark script with both runtime revisions for a comparison.
+
+```bash
+python bench_inference.py --model doit-nano --slots 240 --output native.json
+python bench_inference.py --model doit-nano-q3 --tile 1024 --tokens 48 --kv-bits 8 --mtp-kv-bits 4 --output tiled-q3.json
+python bench_kv_gather.py --output kv.json
+python validate_prefill_gpu.py --variant nano
+python validate_prefill_gpu.py --variant flash
+```
 
 ## Prompt processing
 
@@ -12,7 +55,7 @@ The same 2,463-token retrieval prompt asked for the color assigned to item 326. 
 | [2,048](../reports/pp-after.json) | 75.58 | 32.62 s | 19.56 GB | 47.0% | 6/64 |
 | [4,096](../reports/pp-4096.json) | 93.25 | 26.45 s | 12.49 GB | 55.4% | 11/51 |
 
-`python bench_http.py` sends the test to an idle server. Set `--prefill-chunk` when starting the server for each comparison. The configured tile is an upper bound. Vision or low available graphics memory may reduce it to 768 or 2,048 tokens, increasing file traffic. Larger tiles let the runtime group more tokens by expert and read each required record once per tile. The GPU kernel keeps the GDP recurrent row live over a whole tile. Prompt indexing and routing use the CPU and GPU. A four-worker read pool and pinned buffers overlap file access with ready expert work.
+`python bench_http.py` sends the test to an idle server. Set `--prefill-chunk` when starting the server for each comparison. The configured tile is an upper bound. Vision or low available graphics memory may reduce it to 768 or 2,048 tokens, increasing file traffic. Larger tiles let the runtime group more tokens by expert and read each required record once per tile. The GPU kernel keeps the GDP recurrent row live over a whole tile. Prompt indexing and routing use the CPU and GPU. The current runtime uses a six-worker read pool and a separate two-worker host copy pool.
 
 PP excludes reused input tokens. TG includes generated thinking tokens and excludes first-token latency. Windows utilization is the maximum of the server process's compute and 3D engine counters sampled approximately every 500 ms. File bytes requested include operating system cache hits and are not physical SSD traffic. **Sustained 80% GPU utilization was not achieved.** No synthetic busywork is added to the inference loop.
 
@@ -39,7 +82,7 @@ A separate code generation check with a Low per-request override streamed 62 tok
 
 ### Native MXFP4 optimization (2026-12-28)
 
-The unquantized Native set was measured on the internal NVMe copy of `nano-experts.dt` at `C:\Users\asus\Desktop\project`, with automatic residency, MTP3, Thinking Off, greedy sampling, a 4,096-token tile and the same 4,044-token retrieval prompt. Both versions returned `black`. The [baseline commit](https://github.com/hanchangha1127/doit/tree/8e477fc) and the optimized working tree were run back to back on the same host.
+The unquantized Native set was measured on the internal NVMe copy of `nano-experts.dt`, with automatic residency, MTP3, Thinking Off, greedy sampling, a 4,096-token tile and the same 4,044-token retrieval prompt. Both versions returned `black`. The [baseline commit](https://github.com/hanchangha1127/doit/tree/8e477fc) and the optimized working tree were run back to back on the same host.
 
 | Version | PP tok/s | Time to first token | Requested expert bytes | GPU slots per layer |
 | --- | ---: | ---: | ---: | ---: |
@@ -101,7 +144,7 @@ Alternating runs against temporary worktrees of the prior commits measured:
 
 These are short deterministic generation checks on an external USB SSD, not long-context quality measurements. Absolute speed still depends on available host memory and whether the OS cache is warm. During review, a Flash Q3 smoke run under a lower-memory host state kept 176 draft experts on GPU and streamed all main experts; it still returned `4` and `Paris` with MTP3 ([report](../reports/flash-q3-v2-stream-opt-smoke.json)). A Nano Q1 four-case smoke also passed after the shared expert-kernel refactor ([report](../reports/nano-q1-stream-opt-smoke.json)).
 
-The review added the dedicated copy pool and a lazy draft-width host buffer for quantized Flash when MTP is not fully GPU-resident. Verification after the change: 60 unit tests passed, `validate_gpu.py`, `validate_decode_gpu.py`, `validate_flash_gpu.py` and `tests.test_attention` passed. The full server-driven `bench_flash_prefill.py --document` document run remains a follow-up check.
+The review added the dedicated copy pool and a lazy draft-width host buffer for quantized Flash when MTP is not fully GPU-resident. Verification after the change: 60 unit tests passed, `validate_gpu.py`, `validate_decode_gpu.py`, `validate_flash_gpu.py` and `tests.test_attention` passed. The [subsequent server-driven document check](../reports/pp-flash-runtime.json) passed all five cases.
 
 ## Cache replay
 
@@ -133,5 +176,5 @@ An 80-token counting request with FP8 main K/V and BF16 draft K/V used 20 verifi
 - Four reconstructed safetensors files matched the pinned upstream digests. File correctness and inference parity are different tests.
 - The grouped expert kernel was checked against a separate unpack-and-multiply calculation. The fused recurrent update was compared to a PyTorch loop.
 - A synthetic index selection and gather reached 1,048,576 stored positions for one layer. A 4,044-token retrieval prompt was also tested end to end. No test here establishes 1M end-to-end speed, quality or memory fit.
-- Main K/V pages use BF16 or scaled FP8/FP4. MTP K/V and the attention index keys remain BF16. Below the sparse threshold it attends to all valid causal positions. At longer lengths the learned indexer selects up to 2,048 keys per query. More host memory is reclaimed from the cache as context grows.
+- Main and MTP K/V pages independently support BF16, scaled FP8 and scaled FP4. The index keys retain BF16 precision. Below the sparse threshold it attends to all valid causal positions. At longer lengths the learned indexer selects up to 2,048 keys per query. More host memory is reclaimed from the cache as context grows.
 - The Linux loader and shell launcher are provided for compatible ROCm systems. Hardware measurements in this document are from Windows only.

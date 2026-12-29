@@ -53,7 +53,7 @@ python -m doit_dt prepare
 For a custom parent or a pre-downloaded source, specify explicit paths. Use `pack` to skip network access.
 
 ```powershell
-python -m doit_dt pack --source 'F:\NemoChonk-Nano-95B-A7B-Preview' --model-dir 'F:\NemoChonk-Nano-95B-A7B-Preview-DT-Native'
+python -m doit_dt pack --source 'D:\models\NemoChonk-Nano-95B-A7B-Preview' --model-dir 'D:\models\NemoChonk-Nano-95B-A7B-Preview-DT-Native'
 ```
 
 ```bash
@@ -78,7 +78,7 @@ Do not publish an incomplete directory. If a conversion was interrupted, inspect
 | Start an already converted set | `.\run.ps1` | `bash run.sh` |
 | Custom model directory | `.\run.ps1 -ModelDir 'D:\models\nano'` | `bash run.sh --model-dir /models/nano-dt` |
 
-For explicit overrides, use your environment's Python to run `server.py --model-dir PATH --port 8080 --slots 0 --policy slow --prefill-chunk 4096`. Pick a smaller chunk on devices with less available memory. Run only one engine for a given GPU during measurements.
+For explicit overrides, use your environment's Python to run `server.py --model-dir PATH --port 8080 --slots 0 --policy adaptive --prefill-chunk 4096`. Pick a smaller chunk on devices with less available memory. Run only one engine for a given GPU during measurements.
 
 ### Separate SSD for the experts
 
@@ -107,7 +107,7 @@ The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch
 
 ### Flash prefill checks
 
-A new Flash load may compute and save the fixed chat header under `.runtime/flash-template/` before the server is ready. This is a local runtime cache and is not distributed with the model. If a snapshot is missing or its checksum fails, the worker builds a new one. Live conversations are cached only in the worker's memory. Reusing an exact prefix avoids the corresponding main-model work.
+A new Flash load may compute and save the fixed, empty chat header and its shared reasoning-mode prefix under `.runtime/flash-template/` before the server is ready. This is a local runtime cache and is not distributed with the model. A missing or damaged primary header is rebuilt on startup. Optional headers are used only after an exact token and checksum match. Live conversations are cached only in the worker's memory. The status response separates live snapshot storage (`prefix_bytes`) from the current limit (`prefix_budget_bytes`). This limit is recalculated at request start from host and device headroom, up to 384 MiB. The selected empty template has its own reserved slot. Reusing an exact prefix avoids the corresponding main-model work.
 
 Run `python bench_flash_prefill.py --document` on an idle Flash server to measure the first request, a repeat, a follow-up and two different questions on a common document. The included `flash_warm.json` holds aggregate counts from the fixed synthetic corpus in `calibrate_flash.py`. If regenerating for comparison, unload the server first and pass a new output file to `python calibrate_flash.py --output other-profile.json`.
 
@@ -151,8 +151,31 @@ Use `Content-Type: application/json` and `{}` for control POSTs. Settings change
 
 ## 6. Verification and performance
 
-Run `python -m unittest discover -s tests -v` with the runtime environment. For GPU-only diagnostics, run `python validate_gpu.py --model-dir PATH`, `python validate_decode_gpu.py` and `python validate_flash_gpu.py --model-dir PATH` while the server is stopped. The first checks the grouped expert path, compares the recurrent kernel with the PyTorch loop, and exercises index reads through 1M positions for one layer. The second checks the fused decode kernels, GDP preprocessing and gating, INT4 draft scan with BF16 reranking, and Native/Q3/Q2/Q1 expert dispatch at M=1 and M=4. The Flash check validates the native Flash expert path, MQA, KV formats, 40-head GDP rollback and fused convolution. For a short Flash functional check, run `python smoke_flash_quant.py --bits 3 --report NEW_FILE` with the server stopped; it also exercises the low-memory MTP fallback when fewer than 512 draft experts fit on the GPU. Use `python bench_http.py` against an idle running server for the 2,463-token prompt check. The benchmark is an actual local request. Run `bench_nano.py` only with the server unloaded. See [benchmarks](docs/benchmarks.md) for the offline trace experiment and the limits of these measurements.
+Start with `python -m unittest discover -s tests -v`. Run the following GPU checks one at a time with the HTTP worker unloaded. Supply the installed folders and unused output paths. For a single profile use `--bits 0` for Native or `--bits 3`, `--bits 2` or `--bits 1` for a quantized model in `validate_prefill_gpu.py`.
+
+```bash
+python validate_gpu.py --model-dir /models/nano-native
+python validate_decode_gpu.py --root /models
+python validate_flash_gpu.py --model-dir /models/flash-native
+python -m tests.test_attention
+python validate_prefill_gpu.py --root /models --variant nano
+python validate_prefill_gpu.py --root /models --variant flash
+python bench_kv_gather.py --output kv.json
+```
+
+`--root` expects a parent directory containing the standard DT folder names. The prefill checks compare fused and staged expert outputs with the reference path. Attention checks cover mixed GPU and host pages, rollback, BF16, FP8 and FP4. The synthetic 1M-position check covers one layer. End-to-end 1M quality and speed remain unverified.
+
+Use `bench_inference.py` to compare new documents, repeated prompts, different questions on the same document and 96-token generation. It runs an isolated local benchmark, records answer hashes and reports both PP and TG. Set `--expert-dir` to an existing verified expert copy for storage comparisons. Use a fixed slot count on both revisions to hold cache capacity constant. Default automatic placement prioritizes MTP. The optional `--no-prefix` switch disables live prompt admission. Check `prefix_tokens`, `prefill_bytes` and `prefill_wait_s` alongside TTFT. PP reports zero for full reuse.
+
+```bash
+python bench_inference.py --model doit-nano --slots 240 --output native.json
+python bench_inference.py --model doit-nano-q3 --tile 1024 --tokens 48 --kv-bits 8 --mtp-kv-bits 4 --output q3.json
+python smoke_quant.py --bits 3 --report nano-smoke.json
+python smoke_flash_quant.py --bits 3 --report flash-smoke.json
+```
+
+With the server loaded, use `bench_http.py` for the Nano HTTP check or `bench_flash_prefill.py --document` for Flash. Run `bench_nano.py` and other direct GPU tools only after unloading the worker. See [measurements and reproducibility notes](docs/benchmarks.md#prefill-and-prefix-reuse).
 
 ## 7. Publishing
 
-Run `python source_archive.py ../doit-source.zip` with an unused output name to create a portable bundle. The archive is built from an explicit allow list and checked for CRC errors. The source archive excludes model payloads, temporary files, virtual environments and raw traces. Keep the model folders outside the source repository. The README points to the download page and the pinned Hugging Face revision. [Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native) is available. For future model releases, include all three verified files together with the original license, attribution, source revision, conversion settings and checksums. Publish model and code separately. Flash conversion, verification and restoration are supported through [the Flash CLI](docs/flash.md). Flash text inference is experimental. For Nano Q profiles use `verify_quant.py` with the matching bit width. The native restore command only supports native files.
+Run `python source_archive.py ../doit-source.zip` with an unused output name to create a portable bundle. The archive is built from an explicit allow list and checked for CRC errors. The archive includes both Nano and Flash PQ codebooks, the HIP kernel sources and benchmark reports. It excludes model payloads, temporary files, virtual environments and raw traces. Local model and expert folder fields are removed from exported reports. Keep the model folders outside the source repository. The README points to the download page and the pinned Hugging Face revision. [Nano DT Native](https://huggingface.co/HCHs/NemoChonk-Nano-95B-A7B-Preview-DT-Native) is available. For future model releases, include all three verified files together with the original license, attribution, source revision, conversion settings and checksums. Publish model and code separately. Flash conversion, verification and restoration are supported through [the Flash CLI](docs/flash.md). Flash text inference is experimental. For Nano Q profiles use `verify_quant.py` with the matching bit width. The native restore command only supports native files.

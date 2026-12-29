@@ -35,8 +35,10 @@ def run(bits, folder, slots, compare_dir=None):
     draft = model.draft
     checked = set()
 
-    def checked_draft(*args):
-        output, state = draft(*args)
+    def checked_draft(*args, **kwargs):
+        output, state = draft(*args, **kwargs)
+        if kwargs.get("last_only"):
+            require(len(output) == 1, "Draft replay projected unused rows")
         b = owner.settings["mtp_kv_bits"]
         k, v, _ = state
         for t in (k, v):

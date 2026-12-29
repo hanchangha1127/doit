@@ -10,19 +10,41 @@ The 18,432 main routed Flash FFNs are also available in sensitivity-guided v2 pr
 
 ## Flash prefill
 
-Use the [Flash prefill report](../reports/flash-prefill.json) to distinguish the time from model selection to readiness, the time from sending a prompt to the first token (TTFT), and actual generation speed. The GPU is still gated by storage bandwidth on the tested external SSD.
+The [five-request HTTP test](../reports/pp-flash-runtime.json) used Flash Native on an external USB SSD, a Radeon 8060S and automatic placement. The worker kept 512 draft experts and 228 main experts on the GPU. It took 64.39 seconds to load with verified local templates. All five responses matched their expected answers.
 
-- The worker streams the core through three bounded buffers while checking each tensor's original digest. It reserves draft experts first, then ranks main experts from a [synthetic calibration](../calibrate_flash.py). All ten routed experts are evaluated. The DT weights do not change.
-- Six pinned host slices feed two GPU slices on a separate HIP stream. An expert is consumed when its transfers finish, even if an earlier request is slower. The output still uses the original token and routing order.
-- The fixed, empty user-message header is evaluated once during Flash preparation. Later loads can restore it from a checksummed, tensor-only file in `.runtime/flash-template/`. Its key includes the model, expert payload, token IDs, runtime, device and KV settings. **No conversation text or live prompt state is persisted to disk.** Only exact token-prefix matches are reused. A system message or a different effort level can change the prefix. Images bypass conversation prefix reuse.
-- Turn boundaries and document breaks can retain an extra in-memory checkpoint without a second pass over the experts. Snapshots are bounded and are discarded on unload. A different trailing question can reuse a matching document. A cache hit is not guaranteed.
-- The default Flash prompt tile cap is 2,048 tokens, reduced under memory pressure. A fused HIP operation evaluates the four-tap convolution and SiLU on larger tiles. The dense prefix cache is bounded to 2,048 positions. The model context limit is separate.
+| Request | Tokens reused / input | Time to first token | Expert bytes requested during prefill |
+| --- | ---: | ---: | ---: |
+| First arithmetic question | 14 / 26 | 20.66 s | 19.96 GB |
+| Identical question | 26 / 26 | 0.016 s | 0 GB |
+| Follow-up | 24 / 36 | 16.59 s | 17.91 GB |
+| First question on a document | 14 / 729 | 92.36 s | 93.50 GB |
+| Different question on that document | 714 / 729 | 24.76 s | 25.20 GB |
 
-On the 64 GiB Radeon 8060S system, the first request after reloading Flash for the same **26-token** arithmetic test took **19.46 s**, versus **40.32 s** before these changes. That result reused the 14-token template but no earlier question or answer. An immediate identical request took 0.02 s. The short follow-up took 15.52 s. Storage, driver memory budgets and OS page cache state can move these numbers substantially. The first build of the empty template in development took 25.41 s and later restoration took about 0.15 s. This one-time work is outside TTFT.
+The first document needed 88.45 s of host batch waits and averaged 5.45% GPU activity. Storage throughput remains the main limit in this test. Byte counts include OS file-cache hits. Loading, first-use template creation and generation after the first token are excluded from TTFT. See the [earlier Flash measurements](../reports/flash-prefill.json) for the original setup.
 
-The first pass over a 729-token retrieval prompt took 94.70 s to the first token, with 93.23 GB of requested expert reads. On the next question about the same document, the engine reused 714 tokens and reached the first token in 25.03 s with 25.06 GB requested. Both answers matched the expected color. Mean GPU utilization during prefill was 27.93% for the initial document and 3.54% for the second question. The initial arithmetic test improved from 2.84% to 4.60%. These runs did not sustain 80% GPU utilization. The workload remains storage-bound.
+- The worker reads and verifies core tensors through three buffers. It reserves draft experts first, then ranks main experts from [synthetic calibration](../calibrate_flash.py). It evaluates all ten selected experts and preserves their route order. Six host slices and two device banks let completed transfers run while slower reads finish.
+- Empty chat headers and their exact shared prefix can be saved under `.runtime/flash-template/`. The key includes the model, expert payload, token IDs, runtime, device and KV settings. The worker verifies a matching snapshot before reuse. This also allows a request with a different Thinking level to use its own header, or the shared portion when available.
+- The default prompt tile cap is 2,048 tokens. The [adaptive live prefix cache](benchmarks.md#how-the-runtime-avoids-repeated-work) can span tiles while the recurrent state, hidden rows and committed KV rows fit. It keeps up to four snapshots, counts shared storage once and excludes image requests. Live conversation state stays in the worker's memory and is released on unload.
 
 Start the server with Flash, let it finish preparing, and run `python bench_flash_prefill.py --document` against the idle loopback service. Use a freshly loaded worker when comparing the first request. The optional document test can read tens of GB. Monitor reports **PP expert reads** (application-requested bytes, including OS cache hits) and **PP batch wait** (time waiting for host batches, which may overlap device work). PP speed uses uncached tokens only.
+
+### Flash Q3 with a partially resident draft bank
+
+The [mixed-request test](../reports/pp-prefix-pressure.json) used 40 resident draft experts, 967 resident main experts, 512-token tiles, FP8 target KV and FP4 draft KV. It inserted a short explanation and its repeat between two requests for the same 1,246-token document. All six response hashes matched across the two policies.
+
+| Flash Q3 request | Fixed 192 MiB snapshot budget | Adaptive snapshot budget |
+| --- | ---: | ---: |
+| New document, TTFT | 138.90 s | 138.09 s |
+| Same document after the short exchange, TTFT | 138.34 s | 0.019 s |
+| Same document, full request | 139.85 s | 2.02 s |
+| Same document, prefill reads | 138.57 GB | 0 GB |
+| Changed question, TTFT | 12.40 s | 13.15 s |
+
+The adaptive policy kept the document using 251.09 MiB across live snapshots at the repeat. Decode still needed 1.89 GB of expert requests. The first document remained storage-bound and the changed question was slightly slower. This is one run per policy. The reference was an intermediate build with a fixed prefix budget.
+
+```bash
+python bench_inference.py --model doit-flash-q3 --slots 40 --tile 512 --items 200 --tokens 12 --kv-bits 8 --mtp-kv-bits 4 --output flash-q3.json
+```
 
 ## Flash decode optimization (2026-12-29)
 

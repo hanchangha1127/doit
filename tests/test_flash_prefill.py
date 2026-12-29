@@ -11,7 +11,7 @@ import torch
 from doit_runtime.flash_stream import BATCH, TransferRing, layout, contiguous_runs
 from doit_runtime.prefix import PrefixCache, checkpoint_boundary
 from doit_runtime.flash_profile import placement, boot_order
-from doit_runtime.template import read_snapshot, write_snapshot, prologue
+from doit_runtime.template import read_snapshot, write_snapshot, prologue, shared_prologue
 from doit_runtime.policy import Residency
 from doit_runtime.cache import ExpertCache
 
@@ -59,6 +59,25 @@ class FlashPrefill(unittest.TestCase):
                 return SimpleNamespace(tokens=[1, 36, 5, 37, 3, 4])
 
         self.assertEqual(prologue(Encoder(), "off"), [1, 36, 5, 37, 3])
+
+    def test_cross_mode_fork_is_exact_and_contains_no_request(self):
+        class Encoder:
+            def encode_chat_completion(self, req):
+                assert len(req.messages) == 1 and req.messages[0].content == ""
+                mode = {"low": 1001, "high": 1002, "max": 1003}[req.reasoning_effort]
+                return SimpleNamespace(tokens=[1, 36, 9071, mode, 37, 3, 4])
+
+        tok = Encoder()
+        common = shared_prologue(tok)
+        self.assertEqual(common, [1, 36, 9071])
+        p = PrefixCache()
+        p.pin(prologue(tok, "high"), {}, "fixed")
+        p.remember(common, {}, torch.ones(1))
+        direct = prologue(tok, "off") + [1111, 4, 34, 35]
+        self.assertEqual(p.lookup(direct)[0], 3)
+        self.assertEqual(p.lookup(prologue(tok, "high"))[0], 6)
+        self.assertEqual(p.lookup([1, 36, 0])[0], 0)
+        self.assertEqual(checkpoint_boundary(direct, tok, len(common)), len(direct) - 2)
 
     def test_snapshot_integrity_and_keys(self):
         with tempfile.TemporaryDirectory() as td:

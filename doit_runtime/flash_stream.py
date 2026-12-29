@@ -8,6 +8,7 @@ from time import perf_counter
 import torch
 
 from doit_dt.format import STRIDE, slot_of
+from .prefill import apply_group, route_layout
 
 BATCH = 8
 
@@ -23,18 +24,20 @@ def contiguous_runs(ids, maximum=4):
         i = j
 
 
+def ready_reads(pending, target):
+    """Snapshot each future once so a racing completion cannot vanish between polls."""
+    while True:
+        ready, waiting = [], []
+        for future in pending:
+            (ready if future.done() else waiting).append(future)
+        if not waiting or sum(len(pending[f][0]) for f in ready) >= target:
+            return sorted(ready, key=lambda f: pending[f][1][0])
+        wait(waiting, return_when=FIRST_COMPLETED)
+
+
 def layout(group, pairs, resident=None):
-    positions = []
-    rows = []
     packed = sum(len(pairs[i]) for i in group) >= 3 * len(group)
-    for s, i in enumerate(group):
-        start = len(positions)
-        positions.extend(pairs[i])
-        row = s if resident is None else resident[i]
-        if packed:
-            rows.extend((row, j, min(4, len(positions) - j)) for j in range(start, len(positions), 4))
-        else:
-            rows.extend([row] * len(pairs[i]))
+    positions, rows = route_layout(group, pairs, resident, 4 if packed else 0)
     return positions, rows, packed
 
 
@@ -334,17 +337,7 @@ def stream_decode(cache, layer, fetched, mtp, latent, probs, norm_weight, kernel
             while pending_cold:
                 wait_t0 = perf_counter()
                 target = 4 if rem_experts > 4 else 1
-                done = [f for f in pending_cold if f.done()]
-                ready_n = sum(len(pending_cold[f][0]) for f in done)
-                while ready_n < target:
-                    not_done = [f for f in pending_cold if not f.done()]
-                    if not not_done:
-                        break
-                    newly_done, _ = wait(not_done, return_when=FIRST_COMPLETED)
-                    done.extend(newly_done)
-                    ready_n = sum(len(pending_cold[f][0]) for f in done)
-                if len(done) > 1:
-                    done.sort(key=lambda f: pending_cold[f][1][0])
+                done = ready_reads(pending_cold, target)
                 batch_experts, batch_fidxs, batch_views = [], [], []
                 for f in done:
                     exps, fidxs, views = pending_cold[f]
@@ -393,8 +386,7 @@ def stream(cache, layer, ids, mtp, latent, kernel):
     ring = cache.transfer_ring
     ring.set_mode("chunk")
     retain = cache.flash_admission(layer, mtp, pairs, cold, ram)
-    values = latent.float().contiguous()
-    result = values.new_empty((ids.numel(), values.shape[-1]))
+    result = latent.new_empty((ids.numel(), latent.shape[-1]), dtype=torch.float32)
     # Front-load two SSD batches, then run cached CPU rows while the disk is busy.
     cold_chunks = [cold[i : i + BATCH] for i in range(0, len(cold), BATCH)]
     warm_chunks = [ram[i : i + BATCH] for i in range(0, len(ram), BATCH)]
@@ -434,15 +426,7 @@ def stream(cache, layer, ids, mtp, latent, kernel):
             waiting[i] = (group, pending)
 
     def execute(bank, group, resident=None):
-        if not group:
-            return
-        pos, rows, packed = layout(group, pairs, resident)
-        # Copy indices via pinned memory; constructing CUDA tensors directly from
-        # Python lists introduces an implicit stream fence on every small batch.
-        dst = torch.tensor(pos, dtype=torch.int64, pin_memory=True).to("cuda", non_blocking=True)
-        idx = torch.tensor(rows, dtype=torch.int32, pin_memory=True).to("cuda", non_blocking=True)
-        y = kernel(bank, idx, values.index_select(0, dst // 10), grouped=True, packed_spans=packed)
-        result.index_copy_(0, dst, y)
+        apply_group(kernel, bank, group, pairs, resident, latent, result)
 
     feed()
 
@@ -484,6 +468,6 @@ def stream(cache, layer, ids, mtp, latent, kernel):
                 wait(work)
             torch.cuda.synchronize()
             raise
-        return result.view(-1, 10, values.shape[-1])
+        return result.view(-1, 10, latent.shape[-1])
 
     return run

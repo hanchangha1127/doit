@@ -1,8 +1,65 @@
 """Route an entire prompt tile, group by expert, and stream misses without polluting decode LRU."""
 
 from collections import defaultdict
+from concurrent.futures import wait
+from time import perf_counter
 import torch
 from doit_dt.format import STRIDE, slot_of, FLASH
+
+
+def route_layout(group, pairs, resident, pack_size):
+    """Pack local or staged rows, retaining the original top-10 route positions."""
+    positions, rows = [], []
+    for index, expert in enumerate(group):
+        start = len(positions)
+        positions.extend(pairs[expert])
+        row = index if resident is None else resident[expert]
+        if pack_size:
+            end = len(positions)
+            rows.extend((row, j, min(pack_size, end - j)) for j in range(start, end, pack_size))
+        else:
+            rows.extend([row] * len(pairs[expert]))
+    return positions, rows
+
+
+def apply_group(kernel, bank, group, pairs, resident, latent, result, preferred=None):
+    if not group:
+        return
+    total = sum(len(pairs[i]) for i in group)
+    fused = (
+        preferred is None
+        and total >= 3 * len(group)
+        and bank.shape[1] in getattr(kernel, "prefill_fns", {})
+        and latent.dtype == torch.bfloat16
+        and latent.is_contiguous()
+        and latent.data_ptr() % 16 == 0
+    )
+    if fused:
+        pos, spans = route_layout(group, pairs, resident, 8)
+        # Ship both arrays in a single small async transfer.
+        meta = torch.empty(total + 3 * len(spans), dtype=torch.int32, pin_memory=True)
+        cpu = meta.numpy()
+        cpu[:total] = pos
+        cpu[total:].reshape(-1, 3)[:] = spans
+        meta = meta.to(latent.device, non_blocking=True)
+        kernel.prefill_part(bank, meta[total:].view(-1, 3), meta[:total], latent, result)
+        return
+
+    preferred = preferred or (4 if FLASH else 16)
+    if preferred >= 16 and total >= 12 * len(group):
+        pack_size = 16
+    elif preferred >= 8 and total >= 5 * len(group):
+        pack_size = 8
+    else:
+        pack_size = 4 if total >= 3 * len(group) else 0
+    pos, rows = route_layout(group, pairs, resident, pack_size)
+    dst = torch.tensor(pos, dtype=torch.int64, pin_memory=True).to(latent.device, non_blocking=True)
+    idx = torch.tensor(rows, dtype=torch.int32, pin_memory=True).to(latent.device, non_blocking=True)
+    out = kernel(
+        bank, idx, latent.index_select(0, dst // 10), grouped=True,
+        packed_spans=bool(pack_size), pack_size=pack_size or 4,
+    )
+    result.index_copy_(0, dst, out)
 
 
 class PackedTransferRing:
@@ -13,18 +70,23 @@ class PackedTransferRing:
         self.width = width
         self.host = cache.ring
         self.transfer = torch.cuda.Stream()
+        # Draft rows keep native precision. When no draft needs staging,
+        # allocate both temporary banks at the smaller target record width.
+        draft = (0, True)
+        stride = STRIDE if draft in cache.banks and draft not in cache.direct else cache.main_stride
         self.scratch = [
-            torch.empty((width, STRIDE), device="cuda", dtype=torch.uint8) for _ in range(2)
+            torch.empty((width, stride), device="cuda", dtype=torch.uint8) for _ in range(2)
         ]
-        self.release = [None] * len(self.host)
+        self.transfer.wait_stream(torch.cuda.current_stream())
         self.consumed = [None, None]
         self.cursor = 0
 
     def acquire(self, i):
-        for event in (self.release[i], self.cache.events[i]):
-            if event is not None:
-                event.synchronize()
-        self.release[i] = None
+        # Decode and prefill share the same pinned buffers, including short
+        # final tiles that switch dispatch modes before the request ends.
+        event = self.cache.events[i]
+        if event is not None and not event.query():
+            event.synchronize()
         self.cache.events[i] = None
 
     def copy(self, i, count, mtp):
@@ -37,7 +99,7 @@ class PackedTransferRing:
                 self.transfer.wait_event(self.consumed[dev])
             bank[:count].copy_(host[:count], non_blocking=True)
             event = self.transfer.record_event()
-            self.release[i] = event
+            self.cache.events[i] = event
         return dev, bank, event
 
 
@@ -69,16 +131,23 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     stats = cache.stats
     cache.record_routes(mtp, n, sum(len(pairs[i]) for i in local), len(ram), len(cold))
     stats["group_savings"] += n - len(pairs)
-    values = latent.float().contiguous()
-    result = values.new_empty((n, values.shape[-1]))
+    result = latent.new_empty((n, latent.shape[-1]), dtype=torch.float32)
     width = min(96, len(cache.ring[0]))
     # Begin SSD traffic first, with the hot rows already available for GPU execution.
     groups = [cold[i : i + width] for i in range(0, len(cold), width)] + [
         ram[i : i + width] for i in range(0, len(ram), width)
     ]
-    if groups and not hasattr(cache, "packed_transfer"):
-        cache.packed_transfer = PackedTransferRing(cache, width)
     transfer = getattr(cache, "packed_transfer", None)
+    if groups and mtp and transfer is not None and transfer.scratch[0].shape[1] < STRIDE:
+        # MTP may have been re-enabled after a cancelled quantized prompt.
+        # Retire both banks before allocating wider native scratch.
+        for event in transfer.consumed:
+            if event is not None:
+                event.synchronize()
+        del cache.packed_transfer
+        transfer = None
+    if groups and transfer is None:
+        transfer = cache.packed_transfer = PackedTransferRing(cache, width)
 
     def submit(batch, ring):
         transfer.acquire(ring)
@@ -89,7 +158,7 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
             slot = slot_of(layer, batch[i], mtp)
             j = i + 1
             if slot in cache.ram:
-                jobs.append(cache.pool.submit(cache._copy_host, stage[i], cache.ram[slot]))
+                jobs.append(cache.copy_pool.submit(cache._copy_host, stage[i], cache.ram[slot]))
             else:
                 while j < len(batch) and batch[j] == batch[j - 1] + 1 and j - i < 4:
                     j += 1
@@ -99,52 +168,10 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
         return ring, stage, jobs
 
     def apply(bank, group, hot):
-        if not group:
-            return
-        positions = []
-        sources = []
-        slots = []
-        routes = sum(len(pairs[i]) for i in group)
-        preferred = getattr(cache, "pack_size", 4 if FLASH else 16)
-        if preferred >= 16 and routes >= 12 * len(group):
-            pack_size = 16
-        elif preferred >= 8 and routes >= 5 * len(group):
-            pack_size = 8
-        elif routes >= 3 * len(group):
-            pack_size = 4
-        else:
-            pack_size = 0
-        pack = bool(pack_size)
-        for s, i in enumerate(group):
-            start = len(positions)
-            positions.extend(pairs[i])
-            sources.extend(p // 10 for p in pairs[i])
-            row = rows[i] if hot else s
-            if pack:
-                slots.extend(
-                    (row, j, min(pack_size, len(positions) - j))
-                    for j in range(start, len(positions), pack_size)
-                )
-            else:
-                slots.extend([row] * len(pairs[i]))
-        dst = torch.tensor(positions, dtype=torch.int64, pin_memory=True).to(
-            "cuda", non_blocking=True
+        apply_group(
+            kernel, bank, group, pairs, rows if hot else None,
+            latent, result, getattr(cache, "pack_size", None),
         )
-        idx = torch.tensor(slots, dtype=torch.int32, pin_memory=True).to(
-            "cuda", non_blocking=True
-        )
-        src = torch.tensor(sources, dtype=torch.int64, pin_memory=True).to(
-            "cuda", non_blocking=True
-        )
-        out = kernel(
-            bank,
-            idx,
-            values.index_select(0, src),
-            grouped=True,
-            packed_spans=pack,
-            pack_size=pack_size or 4,
-        )
-        result.index_copy_(0, dst, out)
 
     # Start all available staging buffers as soon as routing is known. Staging
     # and the main attention path are independent until routed outputs are needed.
@@ -156,19 +183,28 @@ def group_plan(cache, layer, ids, mtp, latent, kernel):
     stats["scratch_groups"] += len(groups)
 
     def run():
-        apply(cache.banks[key], local, True)
-        compute = torch.cuda.current_stream()
-        for j, batch in enumerate(groups):
-            ring, stage, jobs = pending.pop(j)
-            for future in jobs:
-                future.result()
-            dev, scratch, event = transfer.copy(ring, len(batch), mtp)
-            compute.wait_event(event)
-            apply(scratch, batch, False)
-            transfer.consumed[dev] = compute.record_event()
-            if j + prefetch < len(groups):
-                nxt = j + prefetch
-                pending[nxt] = submit(groups[nxt], nxt % len(cache.ring))
-        return result.view(-1, 10, values.shape[-1])
+        try:
+            apply(cache.banks[key], local, True)
+            compute = torch.cuda.current_stream()
+            for j, batch in enumerate(groups):
+                ring, _stage, jobs = pending[j]
+                start = perf_counter()
+                for future in jobs:
+                    future.result()
+                stats["host_wait_s"] += perf_counter() - start
+                del pending[j]
+                dev, scratch, event = transfer.copy(ring, len(batch), mtp)
+                compute.wait_event(event)
+                apply(scratch, batch, False)
+                transfer.consumed[dev] = compute.record_event()
+                if j + prefetch < len(groups):
+                    nxt = j + prefetch
+                    pending[nxt] = submit(groups[nxt], nxt % len(cache.ring))
+        except BaseException:
+            # Do not let a failed prefill leave writers running into the next request.
+            wait([future for _, _, jobs in pending.values() for future in jobs])
+            torch.cuda.synchronize()
+            raise
+        return result.view(-1, 10, latent.shape[-1])
 
     return run

@@ -112,5 +112,6 @@ class Engine:
             ram_slots=0,
             preloaded=0,
             prefix_bytes=0,
+            prefix_budget_bytes=0,
         )
         self.record_memory()

@@ -201,7 +201,7 @@ class ExpertCache:
         keys = ([DRAFT] if mtp else []) + list(MAIN)
         hist = json.loads(Path(__file__).with_name("warm.json").read_text())
         torch.cuda.empty_cache()
-        free, total = headroom(self.stats)
+        free, _ = headroom(self.stats)
         avail = psutil.virtual_memory().available
         reserve = (4.7 if vision else 4.2) * GIB
         budget = min(free - reserve, avail - 6 * GIB)
@@ -379,7 +379,7 @@ class ExpertCache:
                 if len(active) == PER_LAYER:
                     self.direct.add(key)
                 self.stats["load_pct"] = 50 + int(25 * (n + 1) / len(MAIN))
-            torch.cuda.synchronize()
+        torch.cuda.current_stream().synchronize()
         self.capacity = max(1, main_records // len(MAIN))
         # On Flash, avoid double-buffering expert pages in private mmap RAM and
         # the OS file cache. Leave free host memory for the OS page/standby cache
@@ -601,37 +601,46 @@ class ExpertCache:
             for slot, b, job in jobs:
                 job.result()
                 self.ram[slot] = b
+        torch.cuda.current_stream().synchronize()
         self.ram_limit = len(self.ram)
         self.primed = (mtp, vision)
         self.refresh_stats()
 
     def _bulk(self, slots, bank):
-        is_draft = bool(slots and slots[0] >= MAIN_SLOTS)
-        tmp_buf = None
-        if is_draft and self.ring[0].shape[1] < STRIDE:
-            tmp_buf = torch.empty((8, STRIDE), dtype=torch.uint8, pin_memory=True)
-            buf = tmp_buf
-        else:
-            buf = self.ring[0]
-        try:
-            for start in range(0, len(slots), len(buf)):
-                subset = slots[start : start + len(buf)]
-                stage = self.stage(buf, is_draft)[: len(subset)]
-                jobs = []
-                i = 0
-                while i < len(subset):
-                    j = i + 1
-                    while j < len(subset) and j - i < 4 and subset[j] == subset[j - 1] + 1:
-                        j += 1
-                    jobs.append(self.pool.submit(self._read, subset[i], stage[i:j].numpy()))
-                    i = j
-                for job in jobs:
-                    job.result()
-                bank[start : start + len(subset)].copy_(stage)
-                self.preload_bytes += stage.numel()
-        finally:
-            if tmp_buf is not None:
-                del tmp_buf
+        """Read the next batch while the previous pinned buffer is in flight."""
+        if not slots:
+            return
+        # An eviction can still be reading a pinned row after its GPU fence
+        # has completed, particularly when restoring a disabled MTP bank.
+        self.drain_evicts()
+        stride = self.stride(slots[0] >= MAIN_SLOTS)
+        # A native MTP record can be wider than a quantized target. Use the
+        # same pinned bytes at a different row count, without an extra ring.
+        width = min(len(self.ring[0]), self.ring[0].numel() // stride)
+        if width == 0 or bank.shape[1] != stride or len(bank) < len(slots):
+            raise ValueError("Incompatible expert preload buffer")
+        stream = torch.cuda.current_stream()
+        for start in range(0, len(slots), width):
+            ring_id = self.turn % len(self.ring)
+            self.turn += 1
+            prior = self.events[ring_id]
+            if prior is not None and not prior.query():
+                prior.synchronize()
+            subset = slots[start : start + width]
+            stage = self.ring[ring_id].view(-1)[:len(subset) * stride].view(-1, stride)
+            jobs = []
+            i = 0
+            while i < len(subset):
+                j = i + 1
+                while j < len(subset) and j - i < 4 and subset[j] == subset[j - 1] + 1:
+                    j += 1
+                jobs.append(self.pool.submit(self._read, subset[i], stage[i:j].numpy()))
+                i = j
+            for job in jobs:
+                job.result()
+            bank[start : start + len(subset)].copy_(stage, non_blocking=True)
+            self.events[ring_id] = stream.record_event()
+            self.preload_bytes += stage.numel()
 
     def refresh_stats(self):
         count = sum(len(t) for t in self.tables.values())
@@ -787,6 +796,76 @@ class ExpertCache:
             self.stats["cached_bytes"] = self.stats.get("cached_bytes", 0) + (
                 len(lru) - before_len
             ) * self.stride(mtp)
+        jobs = {}
+        try:
+            return self._stage_decode(key, bank, lru, rows, missing, hits, jobs)
+        except BaseException:
+            # Failure can occur after reads are submitted but before ready()
+            # is returned, including on a metadata fence or allocation.
+            self._abort_decode(lru, jobs)
+            raise
+
+    def _abort_decode(self, lru, jobs):
+        for future in jobs:
+            future.cancel()
+        for future in jobs:
+            if not future.cancelled():
+                # Drain writers but preserve the original scheduling exception.
+                future.exception()
+        self._last_meta_slot = -1
+        lru.clear()
+        self.transfer_stream.synchronize()
+
+    def _stage_decode(self, key, bank, lru, rows, missing, hits, jobs):
+        layer, mtp = key
+        n = len(rows)
+        # Let the I/O workers run while Python packs the route metadata and
+        # the transfer stream uploads it. No bank row is overwritten yet.
+        if missing:
+            ring_id = self.turn % len(self.ring)
+            self.turn += 1
+            evict_prev = self.ring_evicts[ring_id]
+            if evict_prev is not None:
+                evict_prev.result()
+                self.ring_evicts[ring_id] = None
+            event = self.events[ring_id]
+            if event is not None and not event.query():
+                event.synchronize()
+            stage = self.stage(self.ring[ring_id], mtp)
+            previous = lru.last_evicted if self.ram_limit else {}
+            warm_blocks = []
+            warm_indices = set()
+            if self.ram_limit:
+                for i, (expert, _) in enumerate(missing):
+                    slot = slot_of(layer, expert, mtp)
+                    block = self.ram.pop(slot, None)
+                    if block is not None:
+                        self._wait_ram_slot(slot)
+                        warm_indices.add(i)
+                        warm_blocks.append(block)
+                        jobs[self.copy_pool.submit(self._copy_host, stage[i], block)] = (i, i + 1)
+            self.record_routes(mtp, n, hits, len(warm_indices), len(missing) - len(warm_indices))
+            io_calls = 0
+            start = 0
+            while start < len(missing):
+                if start in warm_indices:
+                    start += 1
+                    continue
+                stop = start + 1
+                while (
+                    stop < len(missing)
+                    and stop not in warm_indices
+                    and stop - start < 4
+                    and missing[stop][0] == missing[stop - 1][0] + 1
+                ):
+                    stop += 1
+                slot = slot_of(layer, missing[start][0], mtp)
+                jobs[self.pool.submit(self._read, slot, stage[start:stop].numpy())] = (start, stop)
+                io_calls += 1
+                start = stop
+            if io_calls:
+                self.stats["io_calls"] = self.stats.get("io_calls", 0) + io_calls
+
         grouped_rows = {}
         for pos, row in enumerate(rows):
             lst = grouped_rows.get(row)
@@ -841,51 +920,6 @@ class ExpertCache:
                 return bank, span_tensor, dst_tensor, src_tensor, pack_size
 
             return ready_hit
-
-        ring_id = self.turn % len(self.ring)
-        self.turn += 1
-        evict_prev = self.ring_evicts[ring_id]
-        if evict_prev is not None:
-            evict_prev.result()
-            self.ring_evicts[ring_id] = None
-        event = self.events[ring_id]
-        if event is not None and not event.query():
-            event.synchronize()
-        stage = self.stage(self.ring[ring_id], mtp)
-        previous = lru.last_evicted if self.ram_limit else {}
-        jobs = {}
-        warm_blocks = []
-        warm_indices = set()
-        if self.ram_limit:
-            for i, (expert, _) in enumerate(missing):
-                slot = slot_of(layer, expert, mtp)
-                block = self.ram.pop(slot, None)
-                if block is not None:
-                    self._wait_ram_slot(slot)
-                    warm_indices.add(i)
-                    warm_blocks.append(block)
-                    jobs[self.pool.submit(self._copy_host, stage[i], block)] = (i, i + 1)
-        self.record_routes(mtp, n, hits, len(warm_indices), len(missing) - len(warm_indices))
-        io_calls = 0
-        start = 0
-        while start < len(missing):
-            if start in warm_indices:
-                start += 1
-                continue
-            stop = start + 1
-            while (
-                stop < len(missing)
-                and stop not in warm_indices
-                and stop - start < 4
-                and missing[stop][0] == missing[stop - 1][0] + 1
-            ):
-                stop += 1
-            slot = slot_of(layer, missing[start][0], mtp)
-            jobs[self.pool.submit(self._read, slot, stage[start:stop].numpy())] = (start, stop)
-            io_calls += 1
-            start = stop
-        if io_calls:
-            self.stats["io_calls"] = self.stats.get("io_calls", 0) + io_calls
 
         spill_ev = None
         spill = None
@@ -983,20 +1017,12 @@ class ExpertCache:
                             evict_pairs.append((block, spill[i]))
                             evict_slots.append(slot)
                     if evict_pairs:
-                        evict_fut = self.pool.submit(self._finish_evicts, spill_ev, evict_pairs)
+                        evict_fut = self.copy_pool.submit(self._finish_evicts, spill_ev, evict_pairs)
                         self.ring_evicts[ring_id] = evict_fut
                         for slot in evict_slots:
                             self.ram_pending[slot] = evict_fut
             except BaseException:
-                for fut in jobs:
-                    fut.cancel()
-                for fut in jobs:
-                    if not fut.cancelled():
-                        try:
-                            fut.result()
-                        except BaseException:
-                            pass
-                lru.clear()
+                self._abort_decode(lru, jobs)
                 raise
             self.stats["host_wait_s"] += time.perf_counter() - wait
             return bank, span_tensor, dst_tensor, src_tensor, pack_size

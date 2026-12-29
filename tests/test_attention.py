@@ -102,6 +102,20 @@ def validate_device(kernel):
     results = {}
     for bits in (16, 8, 4):
         peak = 0.0
+        # Cross the GPU/host boundary. Exercise both a single host page and
+        # several pages with duplicate, non-monotone and all-resident indices.
+        data = torch.randn((2 * PAGE + 8, 256), device="cuda", dtype=torch.bfloat16)
+        index = torch.zeros_like(data[:, :128])
+        k, v = kernel.pack_kv(data, -data, bits)
+        for length in (PAGE + 8, 2 * PAGE + 8):
+            hist = History(bits=bits).extend(k[:length], v[:length], index[:length])
+            for batch in ([[1, 1, 0]], [[PAGE + 3, PAGE, length - 1]],
+                          [[length - 1, 2, PAGE], [PAGE, 1, length - 1]]):
+                chosen = torch.tensor(batch, device="cuda")
+                for device in ("cuda", "cpu"):
+                    a, b = hist.gather(chosen.to(device))
+                    assert torch.equal(a, k[chosen].to(device))
+                    assert torch.equal(b, v[chosen].to(device))
         for n, m in ((1, 1), (4, 31), (4, 32), (4, 33), (32, 129), (9, 2048)):
             q = torch.randn((n, 16, 256), device="cuda")
             x = torch.randn(m, 768, dtype=torch.bfloat16, device="cuda")

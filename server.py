@@ -128,6 +128,7 @@ class Service:
             ram_slots=0,
             preloaded=0,
             prefix_bytes=0,
+            prefix_budget_bytes=0,
             policy=self.policy,
             mtp_resident=0,
             mtp_pinned=False,

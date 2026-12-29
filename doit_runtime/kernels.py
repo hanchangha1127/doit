@@ -95,9 +95,10 @@ class Wave32:
         self.last_hidden = None
         self._mqa_heads = 32 if FLASH else 16
 
-        src = b"\n".join(
-            Path(__file__).with_name(name).read_bytes() for name in ("mxfp4.hip", "flash.hip")
+        expert_src = b"\n".join(
+            Path(__file__).with_name(name).read_bytes() for name in ("mxfp4.hip", "prefill.hip")
         )
+        src = expert_src + b"\n" + Path(__file__).with_name("flash.hip").read_bytes()
         defines = [
             f"-DDT_HIDDEN={self._hidden}".encode(),
             f"-DDT_LATENT={self._latent}".encode(),
@@ -150,6 +151,7 @@ class Wave32:
         self._w1_lanes = 32 if (self._latent // 32) % 32 == 0 else (16 if (self._latent // 32) % 16 == 0 else 8)
         self._w1_rows_per_block = 256 // self._w1_lanes
         self.decode_fns = {STRIDE: (g32_w1, g32_w2)}
+        self.prefill_fns = {STRIDE: self._prefill_functions(self.module)}
         # Reusable decode scratch tensors (M <= 4, N <= 64) to avoid per-layer allocations.
         self._dec_hid = torch.empty((64, self._hidden), device="cuda", dtype=torch.float32)
         self._dec_pairs = torch.empty((64, self._latent), device="cuda", dtype=torch.float32)
@@ -221,7 +223,7 @@ class Wave32:
                 values = ",".join(f"{v:.6f}f" for row in palettes(bits) for v in row)
             book = ("__device__ __constant__ __align__(16) float dt_book[] = {" + values + "};\n").encode()
             _, self.quant_module = compile_hip(
-                book + Path(__file__).with_name("mxfp4.hip").read_bytes(), [*defines, *extra]
+                book + expert_src, [*defines, *extra]
             )
             linear_fn = P()
             check(
@@ -244,6 +246,43 @@ class Wave32:
                 check(hip.hipModuleGetFunction(c.byref(qw1), self.quant_module, b"expert_g32_w1"), "q g32 w1")
                 check(hip.hipModuleGetFunction(c.byref(qw2), self.quant_module, b"expert_g32_w2"), "q g32 w2")
                 self.decode_fns[self._main_stride] = (qw1, qw2)
+                self.prefill_fns[self._main_stride] = self._prefill_functions(self.quant_module)
+
+    def _prefill_functions(self, module):
+        first, second = P(), P()
+        for fn, name in ((first, b"prefill_w1"), (second, b"prefill_w2")):
+            check(self.hip.hipModuleGetFunction(c.byref(fn), module, name), name.decode())
+        return first, second
+
+    def prefill_part(self, bank, spans, positions, latent, result):
+        """Compute a disjoint subset of the prompt routes directly into result."""
+        n = positions.numel()
+        if (
+            not 0 < len(spans) <= n <= len(result) < 65536
+            or spans.shape != (len(spans), 3)
+            or spans.dtype != torch.int32 or positions.dtype != torch.int32
+            or result.shape != (10 * len(latent), self._latent)
+            or latent.shape != (len(latent), self._latent)
+            or latent.dtype != torch.bfloat16 or result.dtype != torch.float32
+            or bank.dtype != torch.uint8 or bank.ndim != 2
+            or latent.data_ptr() % 16 or bank.data_ptr() % 16
+            or not all(t.is_cuda and t.is_contiguous() and t.device == latent.device
+                       for t in (bank, spans, positions, latent, result))
+        ):
+            raise ValueError("Invalid grouped prefill inputs")
+        first, second = self.prefill_fns[bank.shape[1]]
+        hidden = torch.empty((n, self._hidden), device=latent.device, dtype=torch.float32)
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        escapes = P(self.escapes.data_ptr() if self.escapes is not None else 0)
+        for fn, src, dst in ((first, latent, hidden), (second, hidden, result)):
+            params = [P(t.data_ptr()) for t in (bank, spans, src, dst)] + [escapes, P(positions.data_ptr())]
+            ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+            check(
+                self.hip.hipModuleLaunchKernel(
+                    fn, dst.shape[1] // 32, len(spans), 1, 256, 1, 1, 0, stream, ptrs, None,
+                ),
+                "prefill_part",
+            )
 
     def pack_kv(self, k, v, bits):
         from .kv import width

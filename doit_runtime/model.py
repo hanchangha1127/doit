@@ -12,10 +12,10 @@ from doit_dt.reader import Part
 from doit_dt.format import FLASH, BASE
 import numpy as np
 from .cache import ExpertCache
-from .prefix import PrefixCache
+from .prefix import LIVE_LIMIT, PrefixCache
 from .loading import Ahead
 from .prefill import group_plan
-from .context import CONTEXTS, attend, trim_attention
+from .context import CONTEXTS, PAGE, attend, trim_attention
 from .kernels import Wave32
 from .kv import KV_BITS, row_bytes, FORMATS
 
@@ -66,10 +66,12 @@ def write_streams(r, w, key, x, kernel=None, add=None):
     return r * retain[None, :, None] + x[:, None, :] * alpha[None, :, None]
 
 
-def mqa(x, w, prev, qkv=None, as_bf16=False):
+def mqa(x, w, prev, qkv=None, as_bf16=False, *, last_only=False):
     if qkv is None:
         qkv = F.linear(x, w["_qkv"])
     q, k, v = qkv.split((MQA_HEADS * 256, 256, 256), -1)
+    if last_only:
+        q = q[-1:]
     q = q.reshape(-1, MQA_HEADS, 256).float()
     out, record = attend(x, q, k, v, w, prev)
     res = project(out, w, "attention.wo")
@@ -265,7 +267,7 @@ class Decoder:
         self.stats = stats
         self.folder = Path(folder)
         self.vision = None
-        self.prefix = PrefixCache()
+        self.prefix = PrefixCache(max_bytes=LIVE_LIMIT)
         self.mtp = None
         self.draft_head = None
         self.attention_config = None
@@ -361,7 +363,7 @@ class Decoder:
         if self.attention_config == config:
             return
         # Both changed quantization and changed reduction order can alter cached hidden states.
-        self.prefix = PrefixCache()
+        self.prefix = PrefixCache(max_bytes=LIVE_LIMIT)
         contexts = [w for _, kind, _, w in self.blocks if kind == "*"]
         if self.mtp is not None:
             contexts.append(self.mtp)
@@ -381,7 +383,18 @@ class Decoder:
             kv_layers=len(contexts),
             kv_bytes_per_token=sum(row_bytes(w["_kv_bits"]) for w in contexts),
             prefix_bytes=0,
+            prefix_budget_bytes=self.prefix.max_bytes,
         )
+
+    def prefix_token_limit(self):
+        """Size a reusable snapshot from this model's actual layers and active KV format."""
+        recurrent = sum(kind == "M" for _, kind, _, _ in self.blocks)
+        static = recurrent * GDP_HEADS * (3 * 704 * 2 + 128 * 64 * 4)
+        per_token = 2 * self.w["norm.weight"].numel() + sum(
+            row_bytes(w.get("_kv_bits", 16)) + 128 * 2
+            for _, kind, _, w in self.blocks if kind == "*"
+        )
+        return min(PAGE, max(0, (self.prefix.max_bytes - static) // per_token))
 
     def plan_moe(self, x, w, layer, mtp=False, as_bf16=False):
         logits = F.linear(x.float(), w["gate.weight"])
@@ -536,8 +549,9 @@ class Decoder:
                     for j, point in enumerate(rollback):
                         point[i] = trim_attention(state[i], len(rollback) - j)
                 elif cut:
-                    record = trim_attention(state[i], len(embeddings) - cut)
-                    rollback[0][i] = tuple(t.clone() for t in record)
+                    # Dense rows are immutable. Paged rows are detached once, at
+                    # snapshot admission, then both prefix lengths share storage.
+                    rollback[0][i] = trim_attention(state[i], len(embeddings) - cut)
             r = write_streams(r, w, "attention_connection", y, self.kernel)
             if mode in ("E", "-"):
                 x = read_streams(r, w, "ffn_connection.reader", "ffn_norm", self.kernel)
@@ -550,16 +564,31 @@ class Decoder:
                     r = write_streams(r, w, "ffn_connection", y, self.kernel)
         return read_streams(r, self.w, "wide_residual_readout", "norm", self.kernel), rollback
 
-    def draft(self, embedding, hidden, prev):
+    def _draft_input(self, embedding, hidden):
         w = self.mtp
         e = norm(embedding, w["mtp_norm_e.weight"], kernel=self.kernel)
         h = norm(hidden, w["mtp_norm_h.weight"], kernel=self.kernel)
-        x = project(torch.cat([e, h], 1), w, "mtp_linear")
+        return project(torch.cat([e, h], 1), w, "mtp_linear")
+
+    def draft_kv(self, embedding, hidden, prev):
+        """Prime a single-block MTP head without projecting queries or running its FFNs."""
+        w = self.mtp
+        x = self._draft_input(embedding, hidden)
+        x = norm(x, w["attention_norm.weight"], kernel=self.kernel)
+        k, v = F.linear(x, w["_qkv"][-512:]).chunk(2, -1)
+        return attend(x, None, k, v, w, prev)[1]
+
+    def draft(self, embedding, hidden, prev, *, last_only=False):
+        w = self.mtp
+        x = self._draft_input(embedding, hidden)
+        tail = x[-1:] if last_only else x
         work = None if FLASH else self.plan_moe(
-            norm(x, w["shortcut_moe_pre_norm.weight"], kernel=self.kernel), w, 0, True
+            norm(tail, w["shortcut_moe_pre_norm.weight"], kernel=self.kernel), w, 0, True
         )
-        a, kv = mqa(norm(x, w["attention_norm.weight"], kernel=self.kernel), w, prev)
-        r = x.float() + a
+        a, kv = mqa(
+            norm(x, w["attention_norm.weight"], kernel=self.kernel), w, prev, last_only=last_only
+        )
+        r = tail.float() + a
         ff = norm(r, w["ffn_norm.weight"], kernel=self.kernel)
         if work is None:
             work = self.plan_moe(ff, w, 0, True)

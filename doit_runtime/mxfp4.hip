@@ -253,8 +253,8 @@ extern "C" __global__ void rms_norm_bf16(
 // Fused residual stream update: r_out[m, s, c] = r_in[m, s, c] * retain[s] + (y1 + y2) * alpha[s].
 // Supports in-place update (r_out == r_in when r_s1 == D) and optional second BF16 summand y2.
 extern "C" __global__ void write_streams_bf16(
-    const float* __restrict__ r_in,
-    float* __restrict__ r_out,
+    const float* r_in,
+    float* r_out,
     const float* __restrict__ retain,
     const float* __restrict__ alpha,
     const unsigned short* __restrict__ y1,
