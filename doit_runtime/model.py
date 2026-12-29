@@ -500,6 +500,26 @@ class Decoder:
                         res = project(out, w, "routed_expert_up_proj")
                         self.cache.mark_layer_done(i, False)
                         return res
+                elif fast_decode and FLASH and key not in self.cache.direct:
+                    # Overlap Flash async route D2H + SSD read submission with probs/latent/attention QKV.
+                    from .flash_stream import stream_decode
+
+                    logits = F.linear(shortcut.float(), w["gate.weight"])
+                    scores = logits.sigmoid()
+                    ids = (logits + w["router_biases"]).topk(10, -1).indices
+                    fetched = self.cache.fetch_ids_async(ids)
+                    probs = scores.gather(1, ids)
+                    probs = (3.16 * probs / probs.sum(-1, keepdim=True)).contiguous()
+                    latent = project(shortcut, w, "routed_expert_down_proj")
+                    x = read_streams(r, w, "attention_connection.reader", "attention_norm", self.kernel)
+                    qkv = F.linear(x, w["_qkv"])
+                    stream_run = stream_decode(
+                        self.cache, i, fetched, False, latent, probs, w["routed_expert_norm.weight"], self.kernel
+                    )
+
+                    def run(stream_run=stream_run, w=w):
+                        out = stream_run()
+                        return project(out, w, "routed_expert_up_proj")
                 else:
                     run = self.plan_moe(shortcut, w, i, as_bf16=True)
                     x = read_streams(r, w, "attention_connection.reader", "attention_norm", self.kernel)

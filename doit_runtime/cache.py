@@ -82,6 +82,7 @@ class ExpertCache:
         self.main_stride=record_bytes(doit_dt._quant_bits, self.part.version, self.part.layout or None)
         self.stats, self.capacity = stats, capacity
         self.pool = ThreadPoolExecutor(6, thread_name_prefix="dt-read")
+        self.copy_pool = ThreadPoolExecutor(2, thread_name_prefix="dt-copy")
         self.policy = "adaptive"
         self.local = threading.local()
         self.handles = []
@@ -93,9 +94,10 @@ class ExpertCache:
         self.auto = False
         self.primed = None
         self.last_pressure = 0
+        ring_stride = self.main_stride if FLASH else STRIDE
         self.ring = [
             torch.empty(
-                (24 if FLASH else max(64, min(capacity, 120)), STRIDE),
+                (24 if FLASH else max(64, min(capacity, 120)), ring_stride),
                 dtype=torch.uint8,
                 pin_memory=True,
             )
@@ -116,6 +118,7 @@ class ExpertCache:
         self._last_meta_slot = -1
         self.layer_done = {}
         self._win_handles = []
+        self._flash_ghost = OrderedDict()
 
     def drain_evicts(self):
         evicts = getattr(self, "ring_evicts", None)
@@ -124,6 +127,9 @@ class ExpertCache:
                 if fut is not None:
                     fut.result()
                     evicts[i] = None
+        ring = getattr(self, "transfer_ring", None)
+        if ring is not None and hasattr(ring, "drain_retain"):
+            ring.drain_retain()
         pending = getattr(self, "ram_pending", None)
         if pending is not None:
             pending.clear()
@@ -150,6 +156,9 @@ class ExpertCache:
     def close(self):
         self.drain_evicts()
         self.pool.shutdown(wait=True)
+        copy_pool = getattr(self, "copy_pool", None)
+        if copy_pool is not None:
+            copy_pool.shutdown(wait=True)
         for fp in self.handles:
             fp.close()
         if sys.platform == "win32":
@@ -372,28 +381,37 @@ class ExpertCache:
                 self.stats["load_pct"] = 50 + int(25 * (n + 1) / len(MAIN))
             torch.cuda.synchronize()
         self.capacity = max(1, main_records // len(MAIN))
-        self.ram_limit = min(
-            MAIN_SLOTS,
-            max(0, int((psutil.virtual_memory().available - 5 * GIB) // self.main_stride)),
-        )
+        # On Flash, avoid double-buffering expert pages in private mmap RAM and
+        # the OS file cache. Leave free host memory for the OS page/standby cache
+        # and warm the hottest non-GPU records directly through the staging ring.
+        self.ram_limit = 0
+        warmed = 0
         if hist and self.auto:
-            selected = boot_order(hist, LAYERS, assigned)[: self.ram_limit]
-            for j in range(0, len(selected), 32):
-                if psutil.virtual_memory().available < 5 * GIB:
+            warm_limit = min(
+                MAIN_SLOTS - main_records,
+                max(0, int((psutil.virtual_memory().available - 3.5 * GIB) // self.main_stride)),
+            )
+            selected = boot_order(hist, LAYERS, assigned)[:warm_limit]
+            warm_slots = sorted(slot_of(layer, i) for layer, i in selected)
+            buf = self.ring[0]
+            stride_buf = self.stage(buf, False)
+            step = len(stride_buf)
+            for j in range(0, len(warm_slots), step):
+                if psutil.virtual_memory().available < 3.0 * GIB:
                     break
+                subset = warm_slots[j : j + step]
                 jobs = []
-                for layer, i in selected[j : j + 32]:
-                    slot = slot_of(layer, i)
-                    block = self._host_record(self.main_stride)
-                    jobs.append((slot, block, self.pool.submit(self._read, slot, block.numpy())))
-                for slot, block, job in jobs:
+                k = 0
+                while k < len(subset):
+                    m = k + 1
+                    while m < len(subset) and m - k < 4 and subset[m] == subset[m - 1] + 1:
+                        m += 1
+                    jobs.append(self.pool.submit(self._read, subset[k], stride_buf[k:m].numpy()))
+                    k = m
+                for job in jobs:
                     job.result()
-                    self.ram[slot] = block
-                self.stats["load_pct"] = 75 + int(19 * len(self.ram) / len(selected))
-            # Preload order is hottest first. Reclaim the cold end first if
-            # the driver reduces the available UMA budget during prefill.
-            self.ram = OrderedDict(reversed(self.ram.items()))
-            self.preload_bytes += self.main_stride * len(self.ram)
+                warmed += len(subset)
+                self.stats["load_pct"] = 75 + int(19 * warmed / max(1, len(warm_slots)))
         self.primed = (mtp, vision)
         self.refresh_stats()
         self.stats.update(
@@ -407,7 +425,8 @@ class ExpertCache:
         )
         print(
             f"Flash: {drafts} draft experts resident, {main_records} main GPU slots, "
-            f"{len(self.ram)}/{self.ram_limit} host slots preloaded",
+            f"{warmed} records warmed in OS file cache "
+            f"(GPU free {headroom(self.stats)[0] / GIB:.2f} GiB, sys avail {psutil.virtual_memory().available / GIB:.2f} GiB)",
             flush=True,
         )
 
@@ -422,7 +441,6 @@ class ExpertCache:
         order = table.order
         table.observe_flash(pairs)
         base = slot_of(layer, 0, mtp)
-        existing = {slot - base for slot in self.ram if base <= slot < base + PER_LAYER}
         pool = set(order) | set(pairs)
 
         def rank(i):
@@ -440,18 +458,72 @@ class ExpertCache:
             else:
                 victim = victims.pop(0)
                 targets[i] = (order[victim], victim)
-        # Distribute the RAM budget across the separate layer working sets.
-        # Limit the incoming population on long scans. Higher-frequency old
-        # residents can outlive a one-off selection even if they missed this pass.
-        count = max(1, self.ram_limit // len(MAIN)) if self.ram_limit else 0
-        retained = set(sorted((existing | set(cold)) - winners, key=rank, reverse=True)[:count])
-        admits = retained.intersection(cold)
+
+        if self.ram_limit <= 0 or mtp:
+            if not targets:
+                return None
+
+            def retain_gpu(group, stage, bank, async_pool=None):
+                for j, i in enumerate(group):
+                    if i in targets:
+                        row, victim = targets[i]
+                        if victim is not None:
+                            order.pop(victim)
+                        self.banks[key][row].copy_(bank[j], non_blocking=True)
+                        order[i] = row
+                return None
+
+            return retain_gpu
+
+        # When explicit host RAM caching is active (tests or custom limit),
+        # use a 2-hit + ghost admission filter over the global LRU self.ram.
+        ghost = getattr(self, "_flash_ghost", None)
+        if ghost is None:
+            ghost = self._flash_ghost = OrderedDict()
         protected = {base + i for i in ram}
         for slot in protected:
-            self.ram.move_to_end(slot)
-        obsolete = [base + i for i in sorted(existing - retained - set(ram), key=rank)]
+            if slot in self.ram:
+                self.ram.move_to_end(slot)
+        gcap = max(512, self.ram_limit)
+        admits = set()
+        for i in cold:
+            if i in winners:
+                continue
+            slot = base + i
+            if slot in self.ram:
+                continue
+            if slot in ghost or len(pairs[i]) >= 2 or len(self.ram) < self.ram_limit:
+                ghost.pop(slot, None)
+                admits.add(i)
+            else:
+                ghost[slot] = None
+                ghost.move_to_end(slot)
+                if len(ghost) > gcap:
+                    ghost.popitem(last=False)
 
-        def retain(group, stage, bank):
+        def _alloc_host_buf():
+            if len(self.ram) < self.ram_limit:
+                try:
+                    return self._host_record(self.stride(mtp))
+                except TypeError:
+                    return self._host_record()
+                except (MemoryError, OSError):
+                    self.ram_limit = len(self.ram)
+                    return None
+            for slot in self.ram:
+                if slot not in protected:
+                    self._wait_ram_slot(slot)
+                    buf = self.ram.pop(slot)
+                    ghost[slot] = None
+                    ghost.move_to_end(slot)
+                    if len(ghost) > gcap:
+                        ghost.popitem(last=False)
+                    return buf
+            return None
+
+        def retain(group, stage, bank, async_pool=None):
+            copy_pairs = []
+            copy_slots = []
             for j, i in enumerate(group):
                 slot = base + i
                 if i in targets:
@@ -460,22 +532,28 @@ class ExpertCache:
                         order.pop(victim)
                     self.banks[key][row].copy_(bank[j], non_blocking=True)
                     order[i] = row
+                    self._wait_ram_slot(slot)
                     self.ram.pop(slot, None)
+                    ghost.pop(slot, None)
                 elif i in admits:
-                    if obsolete:
-                        buf = self.ram.pop(obsolete.pop(0))
-                    elif len(self.ram) < self.ram_limit:
-                        try:
-                            buf = self._host_record(self.stride(mtp))
-                        except (MemoryError, OSError):
-                            self.ram_limit = len(self.ram)
-                            continue
-                    else:
-                        if not self.ram or next(iter(self.ram)) in protected:
-                            continue
-                        _, buf = self.pop_victim()
-                    buf.copy_(stage[j])
+                    buf = _alloc_host_buf()
+                    if buf is None:
+                        continue
                     self.ram[slot] = buf
+                    if async_pool is not None:
+                        copy_pairs.append((buf, stage[j]))
+                        copy_slots.append(slot)
+                    else:
+                        buf.copy_(stage[j])
+            if copy_pairs and async_pool is not None:
+                def _do_copies(pairs=copy_pairs):
+                    for dst_b, src_s in pairs:
+                        self._copy_host(dst_b, src_s)
+                fut = async_pool.submit(_do_copies)
+                for sl in copy_slots:
+                    self.ram_pending[sl] = fut
+                return fut
+            return None
 
         return retain
 
@@ -528,21 +606,32 @@ class ExpertCache:
         self.refresh_stats()
 
     def _bulk(self, slots, bank):
-        for start in range(0, len(slots), len(self.ring[0])):
-            subset = slots[start : start + len(self.ring[0])]
-            stage = self.stage(self.ring[0], subset[0] >= MAIN_SLOTS)[: len(subset)]
-            jobs = []
-            i = 0
-            while i < len(subset):
-                j = i + 1
-                while j < len(subset) and j - i < 4 and subset[j] == subset[j - 1] + 1:
-                    j += 1
-                jobs.append(self.pool.submit(self._read, subset[i], stage[i:j].numpy()))
-                i = j
-            for job in jobs:
-                job.result()
-            bank[start : start + len(subset)].copy_(stage)
-            self.preload_bytes += stage.numel()
+        is_draft = bool(slots and slots[0] >= MAIN_SLOTS)
+        tmp_buf = None
+        if is_draft and self.ring[0].shape[1] < STRIDE:
+            tmp_buf = torch.empty((8, STRIDE), dtype=torch.uint8, pin_memory=True)
+            buf = tmp_buf
+        else:
+            buf = self.ring[0]
+        try:
+            for start in range(0, len(slots), len(buf)):
+                subset = slots[start : start + len(buf)]
+                stage = self.stage(buf, is_draft)[: len(subset)]
+                jobs = []
+                i = 0
+                while i < len(subset):
+                    j = i + 1
+                    while j < len(subset) and j - i < 4 and subset[j] == subset[j - 1] + 1:
+                        j += 1
+                    jobs.append(self.pool.submit(self._read, subset[i], stage[i:j].numpy()))
+                    i = j
+                for job in jobs:
+                    job.result()
+                bank[start : start + len(subset)].copy_(stage)
+                self.preload_bytes += stage.numel()
+        finally:
+            if tmp_buf is not None:
+                del tmp_buf
 
     def refresh_stats(self):
         count = sum(len(t) for t in self.tables.values())
@@ -582,16 +671,17 @@ class ExpertCache:
             return
         self.last_pressure = now
         available = psutil.virtual_memory().available
-        if available < 4 * GIB:
-            for _ in range(min(len(self.ram), int((5 * GIB - available) // self.main_stride))):
+        low_mark = (3.2 if FLASH else 4.0) * GIB
+        target_mark = (3.8 if FLASH else 5.0) * GIB
+        grow_mark = (4.5 if FLASH else 6.0) * GIB
+        if available < low_mark:
+            for _ in range(min(len(self.ram), int((target_mark - available) // self.main_stride))):
                 self.pop_victim()
             self.ram_limit = len(self.ram)
-        elif self.auto:
+        elif self.auto and not FLASH:
             # Recover after a transient memory spike without a second SSD warmup.
             # Only allocate on actual eviction, at most 128 new slots per interval.
-            extra = max(0, int((available - (5 if FLASH else 6) * GIB) // self.main_stride))
-            if not FLASH:
-                extra = min(128, extra)
+            extra = min(128, max(0, int((available - grow_mark) // self.main_stride)))
             capacity = sum(
                 PER_LAYER - size for key, size in self.bank_sizes.items() if key in self.banks
             )

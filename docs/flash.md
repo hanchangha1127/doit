@@ -24,6 +24,14 @@ The first pass over a 729-token retrieval prompt took 94.70 s to the first token
 
 Start the server with Flash, let it finish preparing, and run `python bench_flash_prefill.py --document` against the idle loopback service. Use a freshly loaded worker when comparing the first request. The optional document test can read tens of GB. Monitor reports **PP expert reads** (application-requested bytes, including OS cache hits) and **PP batch wait** (time waiting for host batches, which may overlap device work). PP speed uses uncached tokens only.
 
+## Flash decode optimization (2026-12-29)
+
+The decode path now keeps host experts in the Windows OS file/standby cache instead of duplicating them in a private mmap cache. Startup warms the hottest non-GPU records in sorted contiguous runs. Decode uses a flat pinned staging ring, asynchronous route transfer, the 32-weight-per-lane Native/Q v2 expert kernels, tail-drain batching for the final cold reads, and a separate two-thread host-copy pool for explicit RAM-cache limits. When MTP is not fully GPU-resident on a quantized Flash model, draft host buffers are allocated lazily at the fixed native record width.
+
+Flash draft confidence gating removes low-probability proposals before target verification. All ten routed experts are still evaluated for each verified token, and the target BF16 logits and sampling distribution are unchanged. On the tested 64 GiB machine with the external F: USB SSD, alternating runs improved Flash Q1 v2 by 1.60–1.62×, Flash Q3 v2 by 1.09–1.52× depending on the prompt and cache state, and Flash Native by 1.45× on the tested bicycle prompt. See [decode measurements and caveats](benchmarks.md#flash-decode-optimization-2026-12-29). Absolute speed remains bounded by the external SSD bandwidth and available host memory.
+
+For a short functional check without the HTTP server, run `python smoke_flash_quant.py --bits 3 --report PATH` against the installed Flash Q3 set. The report must be a new file. It verifies two greedy MTP3 prompts and prints the selected GPU slots, OS-cache warm count and available memory.
+
 ## Earlier baseline
 
 The 64 GiB Windows test machine loaded all 512 draft experts. A 26-token prompt asking for 2 + 2 returned 4 after 40.34 seconds to the first token. A separate 31-token counting prompt generated eight tokens in 57.95 seconds including prefill. The target verified all five draft candidates, including the third position. All 380 draft routes were GPU hits, with no MTP file reads. Main experts still incurred substantial SSD traffic. These are short functional checks with FP8 main K/V, BF16 MTP K/V and an external SSD. Do not infer long-context, multimodal or production performance from them.

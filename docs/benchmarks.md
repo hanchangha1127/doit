@@ -76,6 +76,33 @@ Verification after review: 57 unit tests passed, `validate_gpu.py` passed, and [
 
 Rejected experiments: prefetching the next layer from an approximate router hurt both cold and warm Native decode because of mispredictions and extra NVMe contention; Windows `FILE_FLAG_NO_BUFFERING` was slower than `FILE_FLAG_RANDOM_ACCESS`; and a custom Wave32 BF16 GEMV was unnecessary because the existing BF16 projections already saturated memory bandwidth on the tested matrices.
 
+### Flash decode optimization (2026-12-29)
+
+Flash decode was profiled separately on the same Radeon 8060S with the model on the external F: USB SSD. The link reported about 1.00 GB/s physical bandwidth, and 85% of decode time was host wait. A Flash pass must stream hundreds of nonresident main experts because the 31 GB core, 5.99 GB pinned MTP experts and 1.29 GB Q3 scale stream leave limited GPU slots for the 129–221 GB expert set.
+
+The engine changes target that storage path while preserving all ten selected experts and the exact target distribution:
+
+- Flash auto mode keeps the OS file/standby cache as its host tier instead of duplicating records in a private `mmap(-1)` cache. Startup sorts the hottest non-GPU records by file offset and reads them through the existing staging ring to warm the OS cache. This raised observed system-available memory from about 4.7 GiB to 7.4–10.1 GiB in the calibrated runs. A 2-hit plus ghost admission policy remains for explicit host-RAM limits and tests.
+- Flash decode uses a dedicated flat-buffer transfer path with asynchronous route D2H, one metadata slab, double-buffered GPU scratch and the 32-weight-per-lane MXFP4/Q v2 expert kernels. Cold reads are drained in batches of four while work remains, then one at a time for the final experts so GPU work overlaps the last SSD reads. RAM memmoves use a separate two-thread copy pool.
+- Nano's fused expert kernels are shared with Flash through `moe_decode_part` and `moe_reduce_norm`. Flash Q3/Native expert microbenchmarks improved from 3.79 to 1.89 ms (2.00×) and 2.68 to 1.64 ms (1.63×), respectively.
+- Flash MTP uses a confidence gate only for drafting. It computes the draft top-1 probability with the normal masked vocabulary, and skips a candidate when its probability is below 0.45 or the cumulative probability is below 0.35. The target model still verifies every accepted proposal with its original BF16 logits and sampling distribution, so the change is lossless and only removes low-value speculative SSD reads.
+
+Alternating runs against temporary worktrees of the prior commits measured:
+
+| Profile / condition | Prior | Optimized | Ratio | MTP accepted / drafted |
+| --- | ---: | ---: | ---: | --- |
+| Flash Q1 v2, 32 tokens, turn 1, vs `be1b3b1` | 0.883 tok/s | **1.428 tok/s** | **1.62×** | 54% → **90%** |
+| Flash Q1 v2, 32 tokens, turn 2, vs `be1b3b1` | 0.941 tok/s | **1.508 tok/s** | **1.60×** | 54% → **90%** |
+| Flash Q3 v2, 32 tokens, Steam turn 1, vs `be1b3b1` | 0.655 tok/s | **0.860 tok/s** | **1.31×** | 47% → **79%** |
+| Flash Q3 v2, 32 tokens, Steam turn 2, vs `be1b3b1` | 0.697 tok/s | **0.851 tok/s** | **1.22×** | 47% → **79%** |
+| Flash Q3 v2, 32 tokens, bicycle explanation, vs `7ecec33` | 0.670 tok/s | **1.020 tok/s** | **1.52×** | 49% → **90%** |
+| Flash Q3 v2, 32 tokens, Python code, vs `7ecec33` | 0.996 tok/s | **1.083 tok/s** | **1.09×** | 96% → **100%** |
+| Flash Native MXFP4, 16 tokens, bicycle explanation, vs `7ecec33` | 0.313 tok/s | **0.454 tok/s** | **1.45×** | 50% → **73%** |
+
+These are short deterministic generation checks on an external USB SSD, not long-context quality measurements. Absolute speed still depends on available host memory and whether the OS cache is warm. During review, a Flash Q3 smoke run under a lower-memory host state kept 176 draft experts on GPU and streamed all main experts; it still returned `4` and `Paris` with MTP3 ([report](../reports/flash-q3-v2-stream-opt-smoke.json)). A Nano Q1 four-case smoke also passed after the shared expert-kernel refactor ([report](../reports/nano-q1-stream-opt-smoke.json)).
+
+The review added the dedicated copy pool and a lazy draft-width host buffer for quantized Flash when MTP is not fully GPU-resident. Verification after the change: 60 unit tests passed, `validate_gpu.py`, `validate_decode_gpu.py`, `validate_flash_gpu.py` and `tests.test_attention` passed. The full server-driven `bench_flash_prefill.py --document` document run remains a follow-up check.
+
 ## Cache replay
 
 [Replay report](../reports/cache-replay.json). Five short synthetic requests covered arithmetic, Korean, Python, a repeated question and an image. The original route trace had 54,110 choices. At 128 entries per layer the LRU baseline requested 10,814 records. Frequency with a 0.98 decay per batch requested 9,518 records, about 12.0% fewer. Hits rose from 68.25% to 73.23%. In a separate live run both policies produced identical answers on these prompts. Fewer requested records did not guarantee lower total time.

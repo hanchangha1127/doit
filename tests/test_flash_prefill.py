@@ -8,7 +8,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import torch
-from doit_runtime.flash_stream import layout, contiguous_runs
+from doit_runtime.flash_stream import BATCH, TransferRing, layout, contiguous_runs
 from doit_runtime.prefix import PrefixCache, checkpoint_boundary
 from doit_runtime.flash_profile import placement, boot_order
 from doit_runtime.template import read_snapshot, write_snapshot, prologue
@@ -128,3 +128,69 @@ class FlashPrefill(unittest.TestCase):
             self.assertEqual(int(cache.banks[5, False][row]), e)
         self.assertFalse(set(cache.ram) & set(table.order))
         self.assertLessEqual(len(cache.ram), 2)
+
+    def test_admission_os_cache_mode(self):
+        cache = ExpertCache.__new__(ExpertCache)
+        cache.policy = "adaptive"
+        cache.tables = {(5, False): Residency(2)}
+        table = cache.tables[5, False]
+        table.order.update({1: 0, 2: 1})
+        table.score[1] = 8.0
+        table.score[2] = 8.0
+        cache.banks = {(5, False): torch.tensor([[1], [2]])}
+        cache.ram = OrderedDict()
+        cache.ram_limit = 0
+        with (
+            patch("doit_runtime.cache.slot_of", side_effect=lambda l, i, m: i),
+            patch("doit_runtime.cache.MAIN", [5]),
+        ):
+            # Already-hot GPU residents stay put -> fast-path returns None
+            put = cache.flash_admission(5, False, {1: [0, 1], 2: [2, 3], 7: [4]}, [7], [])
+            self.assertIsNone(put)
+            self.assertEqual(len(cache.ram), 0)
+            # Dominant cold expert promotes to GPU without allocating host RAM
+            table.score[2] = 0.0
+            put = cache.flash_admission(5, False, {1: [0], 9: [1, 2, 3, 4]}, [9], [])
+            self.assertIsNotNone(put)
+            put([9], torch.tensor([[9]]), torch.tensor([[9]]))
+        self.assertEqual(set(table.order), {1, 9})
+        self.assertEqual(int(cache.banks[5, False][table.order[9]]), 9)
+        self.assertEqual(len(cache.ram), 0)
+
+    def test_draft_pick_with_prob(self):
+        from doit_runtime.generate import _draft_pick_with_prob, sample
+
+        logits = torch.full((1200,), -10.0)
+        logits[35] = 20.0
+        logits[1005] = 5.0
+        logits[1006] = 5.0
+        tok, prob = _draft_pick_with_prob(logits, thinking=False)
+        self.assertEqual(tok, sample(logits, 0, 1.0, 0.0, thinking=False))
+        self.assertEqual(tok, 1005)
+        self.assertAlmostEqual(prob, 0.5, places=2)
+        tok_t, prob_t = _draft_pick_with_prob(logits, thinking=True)
+        self.assertEqual(tok_t, 35)
+        self.assertGreater(prob_t, 0.99)
+
+    def test_transfer_ring_draft_host_width(self):
+        from doit_dt.format import STRIDE
+
+        ring = TransferRing.__new__(TransferRing)
+        ring.cache = SimpleNamespace(
+            ring=[torch.zeros((24, 8), dtype=torch.uint8) for _ in range(2)]
+        )
+        ring.host = [
+            buf[i : i + BATCH]
+            for buf in ring.cache.ring
+            for i in range(0, len(buf) - BATCH + 1, BATCH)
+        ]
+        ring.host_draft = None
+        self.assertIs(ring.host_for(False), ring.host)
+        with patch(
+            "doit_runtime.flash_stream.torch.empty",
+            side_effect=lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.float32)),
+        ):
+            draft = ring.host_for(True)
+        self.assertEqual(len(draft), len(ring.host))
+        self.assertEqual(tuple(draft[0].shape), (BATCH, STRIDE))
+        self.assertIs(ring.host_for(True), draft)

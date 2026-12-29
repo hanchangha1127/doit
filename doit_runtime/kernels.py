@@ -560,11 +560,10 @@ class Wave32:
         )
         return spans, src, dst
 
-    def moe_decode(self, bank, spans, src, dst, n_routes, latent_bf16, probs, norm_weight):
+    def moe_decode_part(self, bank, spans, src, dst, n_part, latent_bf16):
         fn1, fn2 = self.decode_fns[bank.shape[1]]
-        m = latent_bf16.shape[0]
-        hid = self._dec_hid[:n_routes]
-        pairs = self._dec_pairs[:n_routes]
+        hid = self._dec_hid[:n_part]
+        pairs = self._dec_pairs
         stream = P(torch.cuda.current_stream().cuda_stream)
         esc_ptr = P(self.escapes.data_ptr() if self.escapes is not None else 0)
         n_spans = spans.shape[0]
@@ -592,20 +591,26 @@ class Wave32:
             ),
             "expert_g32_w2",
         )
-        out = torch.empty((m, self._latent), device=latent_bf16.device, dtype=torch.bfloat16)
+
+    def moe_reduce_norm(self, m, probs, norm_weight):
+        out = torch.empty((m, self._latent), device=probs.device, dtype=torch.bfloat16)
         p3 = [
-            P(pairs.data_ptr()), P(probs.data_ptr()), P(norm_weight.data_ptr()),
+            P(self._dec_pairs.data_ptr()), P(probs.data_ptr()), P(norm_weight.data_ptr()),
             P(out.data_ptr()), I(self._latent),
         ]
         pt3 = (P * 5)(*(c.addressof(p) for p in p3))
         check(
             self.hip.hipModuleLaunchKernel(
                 self.moe_reduce_norm_fn, m, 1, 1, 256, 1, 1, 0,
-                stream, pt3, None,
+                P(torch.cuda.current_stream().cuda_stream), pt3, None,
             ),
             "moe_reduce_norm",
         )
         return out
+
+    def moe_decode(self, bank, spans, src, dst, n_routes, latent_bf16, probs, norm_weight):
+        self.moe_decode_part(bank, spans, src, dst, n_routes, latent_bf16)
+        return self.moe_reduce_norm(latent_bf16.shape[0], probs, norm_weight)
 
     def set_layer(self, layer):
         if self.dynamic_layouts and layer in self.layouts_by_layer:

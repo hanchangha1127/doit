@@ -62,6 +62,22 @@ def validate_messages(messages, vision):
     return validated
 
 
+FLASH_DRAFT_MIN_P = 0.45
+FLASH_DRAFT_MIN_CUM_P = 0.35
+
+
+def _draft_pick_with_prob(logits, thinking=False):
+    scores = logits.clone()
+    scores[:2] = -torch.inf
+    scores[3:1000] = -torch.inf
+    if thinking:
+        scores[35] = logits[35]
+    max_val, idx = scores.max(0)
+    lse = torch.logsumexp(scores, dim=0)
+    pair = torch.stack((idx.float(), torch.exp(max_val - lse))).tolist()
+    return int(pair[0]), float(pair[1])
+
+
 def sample(logits, temperature, top_p, min_p=0.005, thinking=False, can_think=False):
     # Results always come from the target distribution. The draft can only save a forward pass.
     scores = logits.clone()
@@ -229,6 +245,8 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
     torch.cuda.current_stream().synchronize()
     if hasattr(model.cache, "packed_transfer"):
         del model.cache.packed_transfer
+    if FLASH and torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > 256 << 20:
+        torch.cuda.empty_cache()
     stats["prefill_seconds"] = time.perf_counter() - start
     stats.update(
         prefill_wait_s=stats["host_wait_s"],
@@ -301,6 +319,7 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
                 )
             scratch_state = mtp_state
             in_thought = thinking
+            cum_p = 1.0
             for j in range(n):
                 if cancelled.is_set():
                     return "cancelled"
@@ -310,6 +329,11 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
                     )
                 if getattr(model, "draft_head", None) is not None:
                     guess = model.draft_argmax(draft[-1:], in_thought)
+                elif FLASH and (FLASH_DRAFT_MIN_P > 0.0 or FLASH_DRAFT_MIN_CUM_P > 0.0):
+                    guess, d_prob = _draft_pick_with_prob(model.logits(draft[-1:])[0], in_thought)
+                    cum_p *= d_prob
+                    if d_prob < FLASH_DRAFT_MIN_P or cum_p < FLASH_DRAFT_MIN_CUM_P:
+                        break
                 else:
                     guess = sample(model.logits(draft[-1:])[0], 0, 1.0, 0.0, in_thought)
                 guesses.append(guess)
