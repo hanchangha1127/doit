@@ -116,10 +116,14 @@ def attend(x, q, k, v, w, prev):
         return torch.cat((first, rest)), state
 
     def ln(t, name):
-        key = "attention.indexer." + name
-        return F.layer_norm(
-            t.float(), (t.shape[-1],), w[key + ".weight"].float(), w[key + ".bias"].float(), eps=1e-6
-        ).to(x.dtype)
+        w_key = "_idx_k_w" if name == "k_norm" else "_idx_q_w"
+        b_key = "_idx_k_b" if name == "k_norm" else "_idx_q_b"
+        if w_key in w:
+            wt, bs = w[w_key], w[b_key]
+        else:
+            key = "attention.indexer." + name
+            wt, bs = w[key + ".weight"].float(), w[key + ".bias"].float()
+        return F.layer_norm(t.float(), (t.shape[-1],), wt, bs, eps=1e-6).to(x.dtype)
 
     def proj(t, name):
         return F.linear(t, w["attention.indexer." + name + ".weight"])

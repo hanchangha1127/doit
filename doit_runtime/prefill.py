@@ -42,6 +42,8 @@ class PackedTransferRing:
 
 
 def group_plan(cache, layer, ids, mtp, latent, kernel):
+    if hasattr(cache, "drain_evicts"):
+        cache.drain_evicts()
     if FLASH and (layer, mtp) not in cache.direct:
         from .flash_stream import stream
 

@@ -1,0 +1,24 @@
+{
+  "bits": 3,
+  "cases": [
+    {
+      "prompt": "What is 2 + 2? Answer with the number only.",
+      "answer": "4",
+      "finish": "stop",
+      "passed": true,
+      "ttft_s": 14.318,
+      "pp": 1.19,
+      "tg": 0.47
+    },
+    {
+      "prompt": "Name the capital of France. Answer in English with just the city name.",
+      "answer": "Paris",
+      "finish": "stop",
+      "passed": true,
+      "ttft_s": 12.18,
+      "pp": 1.48,
+      "tg": 0.34
+    }
+  ],
+  "passed": true
+}

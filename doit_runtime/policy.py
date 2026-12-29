@@ -15,12 +15,14 @@ class Residency:
         self.score = [0.0] * 512
         self.clock = [0] * 512
         self.tick = 0
+        self.last_evicted = {}
 
     def __len__(self):
         return len(self.order)
 
     def clear(self):
         self.order.clear()
+        self.last_evicted = {}
 
     def observe_flash(self, pairs):
         # A new tile contributes at most three uses; a very long prompt must
@@ -51,39 +53,68 @@ class Residency:
         return self.score[i] * _AGES[age] + 1.5 * _RECENT[age]
 
     def reserve(self, ids, policy):
-        counts = Counter(ids)
-        active = set(counts)
-        if len(active) > self.capacity or not all(0 <= i < 512 for i in active):
+        counts = {}
+        for i in ids:
+            if not 0 <= i < 512:
+                raise ValueError("Invalid expert working set")
+            counts[i] = counts.get(i, 0) + 1
+        if len(counts) > self.capacity:
             raise ValueError("Invalid expert working set")
-        self.tick += 1
+        tick = self.tick + 1
+        self.tick = tick
         order = self.order
-        missing = sorted(active.difference(order))
-        hits = len(ids) - sum(counts[i] for i in missing)
+        missing = [i for i in counts if i not in order]
+        if len(missing) > 1:
+            missing.sort()
+        hits = len(ids) - sum(counts[i] for i in missing) if missing else len(ids)
+        score = self.score
+        clock = self.clock
         if policy == "lru":
-            for i in active.intersection(order):
-                order.move_to_end(i)
+            for i in counts:
+                if i in order:
+                    order.move_to_end(i)
         elif policy == "adaptive":
+            ages = _AGES
+            log2 = math.log2
             for i, n in counts.items():
-                age = min(1024, self.tick - self.clock[i])
-                self.score[i] = self.score[i] * _AGES[age] + math.log2(n + 1)
-                self.clock[i] = self.tick
+                age = tick - clock[i]
+                if age > 1024:
+                    age = 1024
+                score[i] = score[i] * ages[age] + log2(n + 1)
+                clock[i] = tick
         elif policy != "fifo":
             decay = {"freq": 1.0, "fast": 0.5, "recent": 0.8, "balanced": 0.94, "slow": 0.98}[policy]
             for i, n in counts.items():
-                self.score[i] = self.score[i] * (decay ** (self.tick - self.clock[i])) + n
-                self.clock[i] = self.tick
+                score[i] = score[i] * (decay ** (tick - clock[i])) + n
+                clock[i] = tick
         needed = len(missing) + len(order) - self.capacity
         if needed > 0:
-            candidates = [i for i in order if i not in active]
+            candidates = [i for i in order if i not in counts]
             if policy == "adaptive":
-                candidates = nsmallest(needed, candidates, key=self.priority)
+                ages = _AGES
+                recent = _RECENT
+
+                def prio(i):
+                    age = tick - clock[i]
+                    if age > 1024:
+                        age = 1024
+                    return score[i] * ages[age] + 1.5 * recent[age]
+
+                candidates = nsmallest(needed, candidates, key=prio)
             elif policy not in ("lru", "fifo"):
                 candidates.sort(
-                    key=lambda i: (self.score[i] * decay ** (self.tick - self.clock[i]), self.clock[i])
+                    key=lambda i: (score[i] * decay ** (tick - clock[i]), clock[i])
                 )
-            free = [order.pop(i) for i in candidates[:needed]]
+            evicted = {}
+            free = []
+            for i in candidates[:needed]:
+                row = order.pop(i)
+                evicted[row] = i
+                free.append(row)
+            self.last_evicted = evicted
         else:
             free = []
+            self.last_evicted = {}
         # Unallocated slots are consecutive. Recycle all removed rows before growing.
         for i in missing:
             order[i] = free.pop() if free else len(order)

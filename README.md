@@ -12,6 +12,8 @@
 
 doit runs each preview from three `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. HIP kernels read native MXFP4 and Nano or Flash Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
 
+The 2026-12-29 decode update fuses residual, normalization, GDP and expert dispatch work, overlaps Native route scheduling with SSD reads, and scores MTP drafts with an INT4 scan followed by exact BF16 reranking. In alternating local runs, Native decode improved from 7.74 to 10.80 tok/s on a first turn and from 10.58 to 16.75 tok/s on a second turn; quantized Nano profiles improved 1.42–1.53×. See [decode measurements and verification](docs/benchmarks.md#decode-optimization-2026-12-29).
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
   <img src="docs/assets/chat.png" alt="doit Chat with a Thinking selector and PP and TG readouts">

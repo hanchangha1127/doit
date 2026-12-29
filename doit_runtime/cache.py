@@ -2,8 +2,10 @@
 
 from .policy import Residency
 from .budget import allocate, DRAFT, MAIN
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import array
 import ctypes
+import sys
 import threading
 import time
 import json
@@ -31,6 +33,32 @@ from collections import OrderedDict
 GIB = 1024**3
 MAIN_STRIDE = record_bytes(doit_dt._quant_bits)
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    _kernel32.SetFilePointerEx.restype = wintypes.BOOL
+    _kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    _kernel32.ReadFile.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _WIN_INVALID_HANDLE = ctypes.c_void_p(-1).value
+    _WIN_GENERIC_READ = 0x80000000
+    _WIN_FILE_SHARE_READ = 0x00000001
+    _WIN_OPEN_EXISTING = 3
+    _WIN_RANDOM_ACCESS = 0x10000000
+
 
 def staging(buf,draft,main_stride=None):
     # Native-sized ring storage can be reused without padding the DMA transfers.
@@ -53,7 +81,7 @@ class ExpertCache:
         self.part = Part(folder, "experts", doit_dt._quant_bits)
         self.main_stride=record_bytes(doit_dt._quant_bits, self.part.version, self.part.layout or None)
         self.stats, self.capacity = stats, capacity
-        self.pool = ThreadPoolExecutor(4, thread_name_prefix="dt-read")
+        self.pool = ThreadPoolExecutor(6, thread_name_prefix="dt-read")
         self.policy = "adaptive"
         self.local = threading.local()
         self.handles = []
@@ -74,14 +102,63 @@ class ExpertCache:
             for _ in range(2)
         ]
         self.events = [None] * len(self.ring)
+        self.ring_evicts = [None] * len(self.ring)
+        self.ram_pending = {}
         self.turn = 0
+        self.transfer_stream = torch.cuda.Stream()
+        self._id_host = torch.empty(128, dtype=torch.int64, pin_memory=True)
+        self._meta_host = [torch.empty(640, dtype=torch.int32, pin_memory=True) for _ in range(8)]
+        self._meta_np = [t.numpy() for t in self._meta_host]
+        self._meta_dev = [torch.empty(640, dtype=torch.int32, device="cuda") for _ in range(8)]
+        self._meta_events = [None] * 8
+        self._meta_use_events = [None] * 8
+        self._meta_turn = 0
+        self._last_meta_slot = -1
+        self.layer_done = {}
+        self._win_handles = []
+
+    def drain_evicts(self):
+        evicts = getattr(self, "ring_evicts", None)
+        if evicts is not None:
+            for i, fut in enumerate(evicts):
+                if fut is not None:
+                    fut.result()
+                    evicts[i] = None
+        pending = getattr(self, "ram_pending", None)
+        if pending is not None:
+            pending.clear()
+
+    def _wait_ram_slot(self, slot):
+        pending = getattr(self, "ram_pending", None)
+        if pending is not None:
+            fut = pending.pop(slot, None)
+            if fut is not None:
+                fut.result()
+
+    def mark_layer_done(self, layer, mtp=False):
+        ev = torch.cuda.current_stream().record_event()
+        self.layer_done[(layer, mtp)] = ev
+        if self._last_meta_slot >= 0:
+            self._meta_use_events[self._last_meta_slot] = ev
+            self._last_meta_slot = -1
+
+    def _finish_evicts(self, spill_event, pairs):
+        spill_event.synchronize()
+        for dst_block, src_stage in pairs:
+            self._copy_host(dst_block, src_stage)
 
     def close(self):
+        self.drain_evicts()
         self.pool.shutdown(wait=True)
         for fp in self.handles:
             fp.close()
+        if sys.platform == "win32":
+            for h in getattr(self, "_win_handles", ()):
+                _kernel32.CloseHandle(h)
+            self._win_handles.clear()
         self.part.close()
         self.direct.clear()
+        self.layer_done.clear()
         if hasattr(self, "transfer_ring"):
             del self.transfer_ring
         if hasattr(self, "packed_transfer"):
@@ -91,8 +168,10 @@ class ExpertCache:
         self.ram.clear()
 
     def reset(self):
+        self.drain_evicts()
         torch.cuda.synchronize()
         self.direct.clear()
+        self.layer_done.clear()
         self.bank_sizes.clear()
         if hasattr(self, "transfer_ring"):
             del self.transfer_ring
@@ -485,8 +564,11 @@ class ExpertCache:
             if oldest >= MAIN_SLOTS:
                 for slot in self.ram:
                     if slot < MAIN_SLOTS:
+                        self._wait_ram_slot(slot)
                         return slot, self.ram.pop(slot)
-        return self.ram.popitem(last=False)
+        slot, block = self.ram.popitem(last=False)
+        self._wait_ram_slot(slot)
+        return slot, block
 
     def reserve_host(self, gib):
         available = psutil.virtual_memory().available
@@ -518,7 +600,9 @@ class ExpertCache:
         self.stats["gpu_allocated"] = torch.cuda.memory_allocated()
 
     def release_mtp(self):
+        self.drain_evicts()
         self.direct.discard(DRAFT)
+        self.layer_done.pop(DRAFT, None)
         self.banks.pop((0, True), None)
         self.tables.pop((0, True), None)
         for slot in list(self.ram):
@@ -539,11 +623,44 @@ class ExpertCache:
             s["mtp_reads"] += reads
 
     def _read(self, slot, dst):
+        off = expert_offset(slot, doit_dt._quant_bits, self.part.version, self.part.layout or None)
+        if sys.platform == "win32":
+            h = getattr(self.local, "win_h", None)
+            if h is None:
+                h = _kernel32.CreateFileW(
+                    str(self.part.path),
+                    _WIN_GENERIC_READ,
+                    _WIN_FILE_SHARE_READ,
+                    None,
+                    _WIN_OPEN_EXISTING,
+                    _WIN_RANDOM_ACCESS,
+                    None,
+                )
+                if h != _WIN_INVALID_HANDLE:
+                    self.local.win_h = h
+                    self._win_handles.append(h)
+                else:
+                    self.local.win_h = 0
+                    h = 0
+            if h:
+                if not _kernel32.SetFilePointerEx(h, off, None, 0):
+                    raise IOError(f"Seek failed for expert record {slot}")
+                nbytes = dst.nbytes
+                ptr = dst.ctypes.data
+                done = 0
+                read_n = wintypes.DWORD(0)
+                while done < nbytes:
+                    if not _kernel32.ReadFile(
+                        h, ctypes.c_void_p(ptr + done), nbytes - done, ctypes.byref(read_n), None
+                    ) or read_n.value == 0:
+                        raise IOError(f"Incomplete expert record {slot}")
+                    done += read_n.value
+                return
         if not hasattr(self.local, "fp"):
             self.local.fp = self.part.path.open("rb", buffering=0)
             self.handles.append(self.local.fp)
         fp = self.local.fp
-        fp.seek(expert_offset(slot, doit_dt._quant_bits, self.part.version, self.part.layout or None))
+        fp.seek(off)
         if fp.readinto(dst) != dst.nbytes:
             raise IOError(f"Incomplete expert record {slot}")
 
@@ -553,7 +670,252 @@ class ExpertCache:
             self.banks[key] = torch.empty((size, self.stride(key[1])), dtype=torch.uint8, device="cuda")
             self.tables[key] = Residency(size)
 
+    def fetch_ids_async(self, ids):
+        n = ids.numel()
+        if n > len(self._id_host):
+            raise ValueError("Route batch exceeds async id buffer")
+        ev_ids = torch.cuda.current_stream().record_event()
+        with torch.cuda.stream(self.transfer_stream):
+            self.transfer_stream.wait_event(ev_ids)
+            self._id_host[:n].copy_(ids.reshape(-1), non_blocking=True)
+            ev_host = self.transfer_stream.record_event()
+        return ev_host, n
+
+    def schedule_decode(self, layer, fetched, mtp=False):
+        self.pressure()
+        key = (layer, mtp)
+        self.ensure(key)
+        bank, lru = self.banks[key], self.tables[key]
+        ev_host, n = fetched
+        ev_host.synchronize()
+        ids = self._id_host[:n].tolist()
+        if n > self.ring[0].shape[0]:
+            raise ValueError("Prefill chunk exceeds transfer buffer")
+        before_len = len(lru)
+        rows, missing, hits = lru.reserve(ids, self.policy)
+        if len(lru) > before_len:
+            self.stats["cached_bytes"] = self.stats.get("cached_bytes", 0) + (
+                len(lru) - before_len
+            ) * self.stride(mtp)
+        grouped_rows = {}
+        for pos, row in enumerate(rows):
+            lst = grouped_rows.get(row)
+            if lst is None:
+                grouped_rows[row] = [pos]
+            else:
+                lst.append(pos)
+        peak = max((len(p) for p in grouped_rows.values()), default=0)
+        pack_size = 4 if peak <= 4 else 8 if peak <= 8 else 16
+        positions = []
+        sources = []
+        spans_flat = []
+        for row, poslist in grouped_rows.items():
+            start = len(positions)
+            positions.extend(poslist)
+            sources.extend(p // 10 for p in poslist)
+            end = len(positions)
+            for j in range(start, end, pack_size):
+                spans_flat.append(row)
+                spans_flat.append(j)
+                rem = end - j
+                spans_flat.append(pack_size if rem > pack_size else rem)
+        n_spans = len(spans_flat) // 3
+        total = len(spans_flat) + 2 * n
+        mslot = self._meta_turn & 7
+        self._meta_turn += 1
+        mev = self._meta_events[mslot]
+        if mev is not None and not mev.query():
+            mev.synchronize()
+        mhost = self._meta_host[mslot]
+        mdev = self._meta_dev[mslot]
+        packed = array.array("i", spans_flat)
+        packed.extend(positions)
+        packed.extend(sources)
+        self._meta_np[mslot][:total] = packed
+        with torch.cuda.stream(self.transfer_stream):
+            use_ev = self._meta_use_events[mslot]
+            if use_ev is not None:
+                self.transfer_stream.wait_event(use_ev)
+            mdev[:total].copy_(mhost[:total], non_blocking=True)
+            meta_ev = self.transfer_stream.record_event()
+        self._meta_events[mslot] = meta_ev
+        self._last_meta_slot = mslot
+        span_tensor = mdev[: 3 * n_spans].view(n_spans, 3)
+        dst_tensor = mdev[3 * n_spans : 3 * n_spans + n]
+        src_tensor = mdev[3 * n_spans + n : total]
+        if not missing:
+            self.record_routes(mtp, n, hits, 0, 0)
+
+            def ready_hit():
+                torch.cuda.current_stream().wait_event(meta_ev)
+                return bank, span_tensor, dst_tensor, src_tensor, pack_size
+
+            return ready_hit
+
+        ring_id = self.turn % len(self.ring)
+        self.turn += 1
+        evict_prev = self.ring_evicts[ring_id]
+        if evict_prev is not None:
+            evict_prev.result()
+            self.ring_evicts[ring_id] = None
+        event = self.events[ring_id]
+        if event is not None and not event.query():
+            event.synchronize()
+        stage = self.stage(self.ring[ring_id], mtp)
+        previous = lru.last_evicted if self.ram_limit else {}
+        jobs = {}
+        warm_blocks = []
+        warm_indices = set()
+        if self.ram_limit:
+            for i, (expert, _) in enumerate(missing):
+                slot = slot_of(layer, expert, mtp)
+                block = self.ram.pop(slot, None)
+                if block is not None:
+                    self._wait_ram_slot(slot)
+                    warm_indices.add(i)
+                    warm_blocks.append(block)
+                    jobs[self.pool.submit(self._copy_host, stage[i], block)] = (i, i + 1)
+        self.record_routes(mtp, n, hits, len(warm_indices), len(missing) - len(warm_indices))
+        io_calls = 0
+        start = 0
+        while start < len(missing):
+            if start in warm_indices:
+                start += 1
+                continue
+            stop = start + 1
+            while (
+                stop < len(missing)
+                and stop not in warm_indices
+                and stop - start < 4
+                and missing[stop][0] == missing[stop - 1][0] + 1
+            ):
+                stop += 1
+            slot = slot_of(layer, missing[start][0], mtp)
+            jobs[self.pool.submit(self._read, slot, stage[start:stop].numpy())] = (start, stop)
+            io_calls += 1
+            start = stop
+        if io_calls:
+            self.stats["io_calls"] = self.stats.get("io_calls", 0) + io_calls
+
+        spill_ev = None
+        spill = None
+        layer_waited = False
+        if previous and 2 * len(missing) <= len(stage):
+            spill = stage[len(missing) : 2 * len(missing)]
+            with torch.cuda.stream(self.transfer_stream):
+                prev_done = self.layer_done.get(key)
+                if prev_done is not None:
+                    self.transfer_stream.wait_event(prev_done)
+                layer_waited = True
+                for i, (_, row) in enumerate(missing):
+                    if row in previous:
+                        spill[i].copy_(bank[row], non_blocking=True)
+                spill_ev = self.transfer_stream.record_event()
+
+        def ready():
+            wait = time.perf_counter()
+            try:
+                if previous and spill_ev is None:
+                    prev_done = self.layer_done.get(key)
+                    if prev_done is not None:
+                        prev_done.synchronize()
+                    # A warm block is still being copied into the staging ring by
+                    # a pool job. Finish those copies before reusing its host memory
+                    # for an evicted GPU row. Disk jobs for cold rows may continue.
+                    if warm_blocks:
+                        for fut, (a, _) in jobs.items():
+                            if a in warm_indices:
+                                fut.result()
+                    free = list(warm_blocks)
+                    for _, row in missing:
+                        if row in previous:
+                            if free:
+                                block = free.pop()
+                            elif len(self.ram) < self.ram_limit:
+                                try:
+                                    block = self._host_record(self.stride(mtp))
+                                except (OSError, MemoryError):
+                                    self.ram_limit = len(self.ram)
+                                    break
+                            elif self.ram:
+                                _, block = self.pop_victim()
+                            else:
+                                break
+                            if block.numel() != self.stride(mtp):
+                                del block
+                                block = self._host_record(self.stride(mtp))
+                            block.copy_(bank[row])
+                            self.ram[slot_of(layer, previous[row], mtp)] = block
+
+                with torch.cuda.stream(self.transfer_stream):
+                    if not layer_waited:
+                        prev_done = self.layer_done.get(key)
+                        if prev_done is not None:
+                            self.transfer_stream.wait_event(prev_done)
+                    if len(jobs) == 1:
+                        fut, (a, b) = next(iter(jobs.items()))
+                        fut.result()
+                        for i in range(a, b):
+                            bank[missing[i][1]].copy_(stage[i], non_blocking=True)
+                    else:
+                        for fut in as_completed(jobs):
+                            fut.result()
+                            a, b = jobs[fut]
+                            for i in range(a, b):
+                                bank[missing[i][1]].copy_(stage[i], non_blocking=True)
+                    dma_ev = self.transfer_stream.record_event()
+                self.events[ring_id] = dma_ev
+                torch.cuda.current_stream().wait_event(dma_ev)
+
+                if spill_ev is not None:
+                    free = list(warm_blocks)
+                    evict_pairs = []
+                    evict_slots = []
+                    for i, (_, row) in enumerate(missing):
+                        if row in previous:
+                            if free:
+                                block = free.pop()
+                            elif len(self.ram) < self.ram_limit:
+                                try:
+                                    block = self._host_record(self.stride(mtp))
+                                except (OSError, MemoryError):
+                                    self.ram_limit = len(self.ram)
+                                    break
+                            elif self.ram:
+                                _, block = self.pop_victim()
+                            else:
+                                break
+                            if block.numel() != self.stride(mtp):
+                                del block
+                                block = self._host_record(self.stride(mtp))
+                            slot = slot_of(layer, previous[row], mtp)
+                            self.ram[slot] = block
+                            evict_pairs.append((block, spill[i]))
+                            evict_slots.append(slot)
+                    if evict_pairs:
+                        evict_fut = self.pool.submit(self._finish_evicts, spill_ev, evict_pairs)
+                        self.ring_evicts[ring_id] = evict_fut
+                        for slot in evict_slots:
+                            self.ram_pending[slot] = evict_fut
+            except BaseException:
+                for fut in jobs:
+                    fut.cancel()
+                for fut in jobs:
+                    if not fut.cancelled():
+                        try:
+                            fut.result()
+                        except BaseException:
+                            pass
+                lru.clear()
+                raise
+            self.stats["host_wait_s"] += time.perf_counter() - wait
+            return bank, span_tensor, dst_tensor, src_tensor, pack_size
+
+        return ready
+
     def schedule(self, layer, ids, mtp):
+        if self.ram_pending:
+            self.drain_evicts()
         self.pressure()
         key = (layer, mtp)
         self.ensure(key)

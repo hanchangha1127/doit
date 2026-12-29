@@ -117,14 +117,51 @@ class Wave32:
         self.gdp_fn = P()
         self.conv_fn = P()
         self.dense_act_fn = P()
-        check(
-            hip.hipModuleGetFunction(c.byref(self.dense_act_fn), self.module, b"dense_act"),
-            "dense_act",
-        )
-        check(
-            hip.hipModuleGetFunction(c.byref(self.conv_fn), self.module, b"causal_four_silu"),
-            "causal_four_silu",
-        )
+        self.read_streams_fn = P()
+        self.rms_norm_f32_fn = P()
+        self.rms_norm_bf16_fn = P()
+        self.write_streams_fn = P()
+        self.gdp_prep_fn = P()
+        self.gdp_gate_norm_fn = P()
+        self.pack_routes_fn = P()
+        self.moe_reduce_norm_fn = P()
+        self.quant_draft_head_fn = P()
+        self.draft_head_s1_fn = P()
+        self.draft_head_s2_fn = P()
+        for fn, name in (
+            (self.dense_act_fn, b"dense_act"),
+            (self.conv_fn, b"causal_four_silu"),
+            (self.read_streams_fn, b"read_streams_norm"),
+            (self.rms_norm_f32_fn, b"rms_norm_f32"),
+            (self.rms_norm_bf16_fn, b"rms_norm_bf16"),
+            (self.write_streams_fn, b"write_streams_bf16"),
+            (self.gdp_prep_fn, b"gdp_prep"),
+            (self.gdp_gate_norm_fn, b"gdp_gate_norm"),
+            (self.pack_routes_fn, b"pack_routes_gpu"),
+            (self.moe_reduce_norm_fn, b"moe_reduce_norm"),
+            (self.quant_draft_head_fn, b"quantize_int4_g64"),
+            (self.draft_head_s1_fn, b"draft_int4_u4_stage1"),
+            (self.draft_head_s2_fn, b"draft_rerank_bf16"),
+        ):
+            check(hip.hipModuleGetFunction(c.byref(fn), self.module, name), name.decode())
+        g32_w1, g32_w2 = P(), P()
+        check(hip.hipModuleGetFunction(c.byref(g32_w1), self.module, b"expert_g32_w1"), "expert_g32_w1")
+        check(hip.hipModuleGetFunction(c.byref(g32_w2), self.module, b"expert_g32_w2"), "expert_g32_w2")
+        self._w1_lanes = 32 if (self._latent // 32) % 32 == 0 else (16 if (self._latent // 32) % 16 == 0 else 8)
+        self._w1_rows_per_block = 256 // self._w1_lanes
+        self.decode_fns = {STRIDE: (g32_w1, g32_w2)}
+        # Reusable decode scratch tensors (M <= 4, N <= 64) to avoid per-layer allocations.
+        self._dec_hid = torch.empty((64, self._hidden), device="cuda", dtype=torch.float32)
+        self._dec_pairs = torch.empty((64, self._latent), device="cuda", dtype=torch.float32)
+        self._dec_spans = torch.empty((64, 3), device="cuda", dtype=torch.int32)
+        self._dec_src = torch.empty(64, device="cuda", dtype=torch.int32)
+        self._dec_dst = torch.empty(64, device="cuda", dtype=torch.int32)
+        self._gdp_q = torch.empty((4, self._gdp_heads, 128), device="cuda", dtype=torch.float32)
+        self._gdp_k = torch.empty((4, self._gdp_heads, 3, 128), device="cuda", dtype=torch.float32)
+        self._gdp_v = torch.empty((4, self._gdp_heads, 3, 64), device="cuda", dtype=torch.float32)
+        self._gdp_beta = torch.empty((4, self._gdp_heads, 3), device="cuda", dtype=torch.float32)
+        self._gdp_decay = torch.empty((4, self._gdp_heads), device="cuda", dtype=torch.float32)
+        self._gdp_batch = torch.empty((4, self._gdp_heads, 64), device="cuda", dtype=torch.float32)
         self.pack_fn = P()
         check(hip.hipModuleGetFunction(c.byref(self.pack_fn), self.module, b"pack_fp_kv"), "pack_fp_kv")
         self.flash_fns = {}
@@ -182,7 +219,7 @@ class Wave32:
                     extra += [b"-DDT_PQ=1", f"-DDT_B1={b1}".encode(), f"-DDT_B2={b2}".encode(), f"-DDT_BOOK2={(1 << b1) * 4}".encode()]
             else:
                 values = ",".join(f"{v:.6f}f" for row in palettes(bits) for v in row)
-            book = ("__device__ __constant__ float dt_book[] = {" + values + "};\n").encode()
+            book = ("__device__ __constant__ __align__(16) float dt_book[] = {" + values + "};\n").encode()
             _, self.quant_module = compile_hip(
                 book + Path(__file__).with_name("mxfp4.hip").read_bytes(), [*defines, *extra]
             )
@@ -202,6 +239,11 @@ class Wave32:
                 )
                 packed[pack] = fn
             self.expert_fns[self._main_stride] = (linear_fn, packed)
+            if version == 2 and not self.dynamic_layouts and self.layout[0] <= 8 and self.layout[1] <= 8:
+                qw1, qw2 = P(), P()
+                check(hip.hipModuleGetFunction(c.byref(qw1), self.quant_module, b"expert_g32_w1"), "q g32 w1")
+                check(hip.hipModuleGetFunction(c.byref(qw2), self.quant_module, b"expert_g32_w2"), "q g32 w2")
+                self.decode_fns[self._main_stride] = (qw1, qw2)
 
     def pack_kv(self, k, v, bits):
         from .kv import width
@@ -339,7 +381,7 @@ class Wave32:
         )
         return out
 
-    def gdp(self, q, k, v, beta, decay, state, *, capture=False):
+    def gdp(self, q, k, v, beta, decay, state, *, capture=False, out_buf=None):
         n = len(q)
         if not n or (capture and n > 4):
             raise ValueError("Invalid GDP step count")
@@ -356,8 +398,11 @@ class Wave32:
         ):
             raise ValueError("Unexpected GDP buffer layout")
         out = state.new_empty((n, *state.shape) if capture else state.shape, dtype=torch.float32)
-        y = q.new_empty((n, heads, 64), dtype=torch.float32)
-        xs = [t.float().contiguous() for t in (q, k, v, beta, decay, state)] + [out, y]
+        y = out_buf if out_buf is not None else q.new_empty((n, heads, 64), dtype=torch.float32)
+        xs = [
+            t if (t.dtype == torch.float32 and t.is_contiguous()) else t.float().contiguous()
+            for t in (q, k, v, beta, decay, state)
+        ] + [out, y]
         params = [P(t.data_ptr()) for t in xs] + [I(n), I(int(capture))]
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
@@ -377,6 +422,190 @@ class Wave32:
             "gdp_batch",
         )
         return y, out
+
+    def read_streams_norm(self, r, coeff, weight):
+        m, _, d = r.shape
+        out = torch.empty((m, d), device=r.device, dtype=torch.bfloat16)
+        params = [
+            P(r.data_ptr()), P(coeff.data_ptr()), P(weight.data_ptr()), P(out.data_ptr()),
+            I(d), I(r.stride(0)), I(r.stride(1)),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.read_streams_fn, m, 1, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "read_streams_norm",
+        )
+        return out
+
+    def rms_norm(self, x, weight):
+        m, d = x.shape
+        fn = self.rms_norm_bf16_fn if x.dtype == torch.bfloat16 else self.rms_norm_f32_fn
+        if x.dtype not in (torch.bfloat16, torch.float32) or not x.is_contiguous():
+            x = x.float().contiguous()
+            fn = self.rms_norm_f32_fn
+        out = torch.empty((m, d), device=x.device, dtype=torch.bfloat16)
+        params = [P(x.data_ptr()), P(weight.data_ptr()), P(out.data_ptr()), I(d)]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                fn, m, 1, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "rms_norm",
+        )
+        return out
+
+    def write_streams(self, r, retain, alpha, y1, y2=None):
+        m, _, d = r.shape
+        r_out = r if (r.stride(1) == d and r.is_contiguous()) else torch.empty(
+            (m, 3, d), device=r.device, dtype=torch.float32
+        )
+        params = [
+            P(r.data_ptr()), P(r_out.data_ptr()), P(retain.data_ptr()), P(alpha.data_ptr()),
+            P(y1.data_ptr()), P(y2.data_ptr() if y2 is not None else 0),
+            I(m), I(d), I(r.stride(0)), I(r.stride(1)),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.write_streams_fn, (m * d + 255) // 256, 1, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "write_streams_bf16",
+        )
+        return r_out
+
+    def gdp_prep(self, prior, qkv_all, bd_raw, conv_w, exp_a, dt_bias, clamp_decay=False, keep_joined=False):
+        length = qkv_all.shape[0]
+        heads = self._gdp_heads
+        dim = heads * 704
+        if length <= 4:
+            q = self._gdp_q[:length]
+            k = self._gdp_k[:length]
+            v = self._gdp_v[:length]
+            beta = self._gdp_beta[:length]
+            decay = self._gdp_decay[:length]
+        else:
+            dev = qkv_all.device
+            q = torch.empty((length, heads, 128), device=dev, dtype=torch.float32)
+            k = torch.empty((length, heads, 3, 128), device=dev, dtype=torch.float32)
+            v = torch.empty((length, heads, 3, 64), device=dev, dtype=torch.float32)
+            beta = torch.empty((length, heads, 3), device=dev, dtype=torch.float32)
+            decay = torch.empty((length, heads), device=dev, dtype=torch.float32)
+        state_buf = torch.empty(
+            (length + 3 if keep_joined else 3, dim), device=qkv_all.device, dtype=torch.bfloat16
+        )
+        params = [
+            P(prior.data_ptr() if prior is not None else 0),
+            P(qkv_all.data_ptr()),
+            P(bd_raw.data_ptr()),
+            P(conv_w.data_ptr()),
+            P(exp_a.data_ptr()),
+            P(dt_bias.data_ptr()),
+            P(q.data_ptr()), P(k.data_ptr()), P(v.data_ptr()),
+            P(beta.data_ptr()), P(decay.data_ptr()),
+            P(state_buf.data_ptr()),
+            I(length), I(qkv_all.stride(0)), I(bd_raw.stride(0)),
+            I(int(clamp_decay)), I(int(keep_joined)),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.gdp_prep_fn, heads, length, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "gdp_prep",
+        )
+        return q, k, v, beta, decay, state_buf
+
+    def gdp_gate_norm(self, batch, qkv_all, gate_offset, o_norm_w):
+        length = batch.shape[0]
+        heads = self._gdp_heads
+        out = torch.empty((length, heads * 64), device=batch.device, dtype=torch.bfloat16)
+        params = [
+            P(batch.data_ptr()), P(qkv_all.data_ptr()), P(o_norm_w.data_ptr()), P(out.data_ptr()),
+            I(qkv_all.stride(0)), I(gate_offset),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.gdp_gate_norm_fn, heads, length, 1, 32, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "gdp_gate_norm",
+        )
+        return out
+
+    def pack_routes(self, ids):
+        n = ids.numel()
+        if n > 64 or ids.dtype != torch.int64:
+            raise ValueError("Unsupported direct route count")
+        ids_flat = ids.reshape(-1)
+        if not ids_flat.is_contiguous():
+            ids_flat = ids_flat.contiguous()
+        spans = self._dec_spans[:n]
+        src = self._dec_src[:n]
+        dst = self._dec_dst[:n]
+        params = [P(ids_flat.data_ptr()), P(spans.data_ptr()), P(src.data_ptr()), P(dst.data_ptr()), I(n)]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.pack_routes_fn, 1, 1, 1, 64, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "pack_routes_gpu",
+        )
+        return spans, src, dst
+
+    def moe_decode(self, bank, spans, src, dst, n_routes, latent_bf16, probs, norm_weight):
+        fn1, fn2 = self.decode_fns[bank.shape[1]]
+        m = latent_bf16.shape[0]
+        hid = self._dec_hid[:n_routes]
+        pairs = self._dec_pairs[:n_routes]
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        esc_ptr = P(self.escapes.data_ptr() if self.escapes is not None else 0)
+        n_spans = spans.shape[0]
+        p1 = [
+            P(bank.data_ptr()), P(spans.data_ptr()), P(src.data_ptr()), P(dst.data_ptr()),
+            P(latent_bf16.data_ptr()), P(hid.data_ptr()), esc_ptr,
+        ]
+        pt1 = (P * 7)(*(c.addressof(p) for p in p1))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                fn1, self._hidden // self._w1_rows_per_block, n_spans, 1, 256, 1, 1, 0,
+                stream, pt1, None,
+            ),
+            "expert_g32_w1",
+        )
+        p2 = [
+            P(bank.data_ptr()), P(spans.data_ptr()), P(src.data_ptr()), P(dst.data_ptr()),
+            P(hid.data_ptr()), P(pairs.data_ptr()), esc_ptr,
+        ]
+        pt2 = (P * 7)(*(c.addressof(p) for p in p2))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                fn2, self._latent // 8, n_spans, 1, 256, 1, 1, 0,
+                stream, pt2, None,
+            ),
+            "expert_g32_w2",
+        )
+        out = torch.empty((m, self._latent), device=latent_bf16.device, dtype=torch.bfloat16)
+        p3 = [
+            P(pairs.data_ptr()), P(probs.data_ptr()), P(norm_weight.data_ptr()),
+            P(out.data_ptr()), I(self._latent),
+        ]
+        pt3 = (P * 5)(*(c.addressof(p) for p in p3))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.moe_reduce_norm_fn, m, 1, 1, 256, 1, 1, 0,
+                stream, pt3, None,
+            ),
+            "moe_reduce_norm",
+        )
+        return out
 
     def set_layer(self, layer):
         if self.dynamic_layouts and layer in self.layouts_by_layer:
@@ -402,6 +631,61 @@ class Wave32:
             "dense_act",
         )
         return out
+
+    def quantize_draft_head(self, w_bf16):
+        vocab, k = w_bf16.shape
+        if w_bf16.dtype != torch.bfloat16 or not w_bf16.is_cuda or not w_bf16.is_contiguous() or k % 64:
+            raise ValueError("Incompatible output weight for INT4 draft head")
+        q = torch.empty((vocab, k // 8), dtype=torch.uint32, device=w_bf16.device)
+        sc = torch.empty((vocab, k // 64), dtype=torch.bfloat16, device=w_bf16.device)
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        params = [P(w_bf16.data_ptr()), P(q.data_ptr()), P(sc.data_ptr()), I(vocab), I(k)]
+        ptrs = (P * 5)(*(c.addressof(p) for p in params))
+        total_groups = vocab * (k // 64)
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.quant_draft_head_fn, (total_groups + 7) // 8, 1, 1, 256, 1, 1, 0,
+                stream, ptrs, None,
+            ),
+            "quantize_int4_g64",
+        )
+        nblocks = (vocab + 31) // 32
+        bvals = torch.empty(nblocks * 2, dtype=torch.float32, device=w_bf16.device)
+        bids = torch.empty(nblocks * 2, dtype=torch.int32, device=w_bf16.device)
+        out_id = torch.empty(1, dtype=torch.int32, device=w_bf16.device)
+        return q, sc, bvals, bids, out_id, nblocks
+
+    def draft_argmax(self, head, w_bf16, x_bf16, thinking=False):
+        q, sc, bvals, bids, out_id, nblocks = head
+        vocab, k = w_bf16.shape
+        x = x_bf16.reshape(-1)
+        if x.dtype != torch.bfloat16 or not x.is_contiguous():
+            x = x.to(torch.bfloat16).contiguous()
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        p1 = [
+            P(q.data_ptr()), P(sc.data_ptr()), P(x.data_ptr()),
+            P(bvals.data_ptr()), P(bids.data_ptr()),
+            I(vocab), I(k), I(int(thinking)),
+        ]
+        pt1 = (P * 8)(*(c.addressof(p) for p in p1))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.draft_head_s1_fn, nblocks, 1, 1, 256, 1, 1, 0, stream, pt1, None,
+            ),
+            "draft_int4_u4_stage1",
+        )
+        p2 = [
+            P(bvals.data_ptr()), P(bids.data_ptr()), I(nblocks * 2),
+            P(w_bf16.data_ptr()), P(x.data_ptr()), I(k), I(int(thinking)), P(out_id.data_ptr()),
+        ]
+        pt2 = (P * 8)(*(c.addressof(p) for p in p2))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.draft_head_s2_fn, 1, 1, 1, 512, 1, 1, 0, stream, pt2, None,
+            ),
+            "draft_rerank_bf16",
+        )
+        return int(out_id.item())
 
     def __call__(self, bank, slots, x, grouped=False, packed_spans=False, pack_size=4):
         x = x.float().contiguous()

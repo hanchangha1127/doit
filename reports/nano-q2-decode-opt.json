@@ -1,0 +1,63 @@
+{
+  "bits": 2,
+  "draft_kv_checked": [
+    4,
+    8,
+    16
+  ],
+  "cases": [
+    {
+      "mtp_kv_bits": 16,
+      "prompt": "대한민국의 수도는 어디인가요? 도시 이름만 한국어로 답하세요.",
+      "answer": "서울",
+      "finish": "stop",
+      "expected_substring": "서울",
+      "passed": true,
+      "drafted": 3,
+      "accepted": 0,
+      "ttft_s": 1.766,
+      "pp": 19.38,
+      "tg": 4.78
+    },
+    {
+      "mtp_kv_bits": 8,
+      "prompt": "What is 17 + 25? Answer with the number only.",
+      "answer": "42",
+      "finish": "stop",
+      "expected_substring": "42",
+      "passed": true,
+      "drafted": 3,
+      "accepted": 0,
+      "ttft_s": 0.314,
+      "pp": 101.11,
+      "tg": 8.86
+    },
+    {
+      "mtp_kv_bits": 4,
+      "prompt": "Name the capital of France. Answer in English with just the name of the city.",
+      "answer": "Paris",
+      "finish": "stop",
+      "expected_substring": "paris",
+      "passed": true,
+      "drafted": 2,
+      "accepted": 0,
+      "ttft_s": 0.329,
+      "pp": 105.89,
+      "tg": 9.24
+    },
+    {
+      "mtp_kv_bits": 16,
+      "prompt": "Write a Python function called square(x) that returns x multiplied by itself. Code only.",
+      "answer": "```python\ndef square(x):\n    return x * x\n```",
+      "finish": "stop",
+      "expected_substring": "def square",
+      "passed": true,
+      "drafted": 11,
+      "accepted": 11,
+      "ttft_s": 0.348,
+      "pp": 102.84,
+      "tg": 29.06
+    }
+  ],
+  "passed": true
+}

@@ -46,6 +46,7 @@ class Engine:
             )
             model.cache.policy = self.policy
             model.cache.warm(self.settings["mtp"], self.settings["vision"], self.slots or None)
+            model.build_draft_head()
             model.chunk = 8 if FLASH else min(12, min(model.cache.bank_sizes.values()) // 10)
             if FLASH:
                 from .template import prime
@@ -84,6 +85,7 @@ class Engine:
                 self.engine.chunk = 8 if FLASH else min(12, min(cache.bank_sizes.values()) // 10)
             else:
                 cache.restore_capacity(new["mtp"], new["vision"])
+            self.engine.build_draft_head()
         torch.cuda.empty_cache()
         self.engine.configure_attention(new["kv_bits"], new["flash_attention"], new["mtp_kv_bits"])
         if FLASH and any(

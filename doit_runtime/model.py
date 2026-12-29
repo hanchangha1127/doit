@@ -25,7 +25,9 @@ GDP_HEADS = 40 if FLASH else 24
 MQA_HEADS = 32 if FLASH else 16
 
 
-def norm(x, weight, eps=1e-5):
+def norm(x, weight, eps=1e-5, kernel=None):
+    if kernel is not None and eps == 1e-5 and x.ndim == 2 and x.is_cuda and x.shape[1] >= 256:
+        return kernel.rms_norm(x, weight)
     x = x.float()
     return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight).to(BF)
 
@@ -34,71 +36,100 @@ def project(x, w, key):
     return F.linear(x.to(BF), w[key + ".weight"])
 
 
-def dense(x, w, key, kernel=None):
+def dense(x, w, key, kernel=None, as_bf16=False):
     a = project(x, w, key + ".w1")
-    if kernel is not None and len(x) > 4:
+    if kernel is not None:
         b = kernel.dense_act(a)
     else:
         af = a.float()
         b = (16 * torch.tanh(af / 16).relu()).square().to(BF)
-    return project(b, w, key + ".w2").float()
+    out = project(b, w, key + ".w2")
+    return out if as_bf16 else out.float()
 
 
-def read_streams(r, w, key, normkey):
+def read_streams(r, w, key, normkey, kernel=None):
     coeff = w[key + ".coeff"]
+    if kernel is not None and r.is_cuda:
+        return kernel.read_streams_norm(r, coeff, w[normkey + ".weight"])
     return norm((r * coeff[None, :, None]).sum(1), w[normkey + ".weight"])
 
 
-def write_streams(r, w, key, x):
+def write_streams(r, w, key, x, kernel=None, add=None):
     alpha = w[key + ".writer.alpha"]
     retain = w[key + ".writer.retain"]
+    if kernel is not None and r.is_cuda and x.dtype == BF and (add is None or add.dtype == BF):
+        return kernel.write_streams(r, retain, alpha, x, add)
+    if add is not None:
+        x = x.float() + add.float()
+    elif x.dtype != torch.float32:
+        x = x.float()
     return r * retain[None, :, None] + x[:, None, :] * alpha[None, :, None]
 
 
-def mqa(x, w, prev):
-    q, k, v = F.linear(x, w["_qkv"]).split((MQA_HEADS * 256, 256, 256), -1)
+def mqa(x, w, prev, qkv=None, as_bf16=False):
+    if qkv is None:
+        qkv = F.linear(x, w["_qkv"])
+    q, k, v = qkv.split((MQA_HEADS * 256, 256, 256), -1)
     q = q.reshape(-1, MQA_HEADS, 256).float()
     out, record = attend(x, q, k, v, w, prev)
-    return project(out, w, "attention.wo").float(), record
+    res = project(out, w, "attention.wo")
+    return (res if as_bf16 else res.float()), record
 
 
-def gdp(x, w, prev, checkpoint, kernel=None, cut=None):
+def gdp(x, w, prev, checkpoint, kernel=None, cut=None, qkv=None, as_bf16=False):
     length = len(x)
     heads = GDP_HEADS
-    projections, gate = F.linear(x, w["_qkv"]).split((heads * 704, heads * 64), -1)
+    if qkv is None:
+        qkv = F.linear(x, w["_qkv"])
+    if kernel is not None:
+        if w.get("_qkv_fused_bd"):
+            bd_raw = qkv[:, heads * 768 :]
+        else:
+            bd_raw = F.linear(x, w["_beta_decay"])
+        prior = prev[0] if prev else None
+        if prior is not None and not prior.is_contiguous():
+            prior = prior.contiguous()
+        keep_joined = bool(checkpoint or cut is not None)
+        q, k, v, beta, decay, state_buf = kernel.gdp_prep(
+            prior, qkv, bd_raw, w["_conv"], w["_expA"], w["_dt_bias"],
+            clamp_decay=FLASH, keep_joined=keep_joined,
+        )
+        s = prev[1] if prev else q.new_zeros((heads, 128, 64))
+        saved = []
+        if cut is not None:
+            a, first = kernel.gdp(q[:cut], k[:cut], v[:cut], beta[:cut], decay[:cut], s)
+            b, s = kernel.gdp(q[cut:], k[cut:], v[cut:], beta[cut:], decay[cut:], first)
+            batch = torch.cat((a, b))
+            saved = [(state_buf[cut : cut + 3].clone(), first)]
+        else:
+            out_buf = kernel._gdp_batch[:length] if length <= 4 else None
+            batch, s = kernel.gdp(q, k, v, beta, decay, s, capture=checkpoint, out_buf=out_buf)
+            if checkpoint:
+                saved = [(state_buf[j + 1 : j + 4], s[j]) for j in range(length - 1)]
+                s = s[-1]
+        out = kernel.gdp_gate_norm(batch, qkv, heads * 704, w["attention.o_norm.weight"])
+        next_prior = (state_buf[-3:].clone() if length > 4 else state_buf[-3:]) if keep_joined else state_buf
+        res = project(out, w, "attention.wo")
+        return (res if as_bf16 else res.float()), (next_prior, s), saved
+    projections, gate = qkv[:, : heads * 768].split((heads * 704, heads * 64), -1)
     prior = prev[0] if prev else projections.new_zeros((3, projections.shape[1]))
     joined = torch.cat((prior, projections))
-    if kernel is not None and length >= 128:
-        mixed = kernel.convolution(joined, w["_conv"])
-    else:
-        conv = joined.float().unfold(0, 4, 1)
-        mixed = F.silu((conv * w["_conv"]).sum(-1))
+    conv = joined.float().unfold(0, 4, 1)
+    mixed = F.silu((conv * w["_conv"]).sum(-1))
     q, k, v = mixed.split([heads * 128, heads * 384, heads * 192], -1)
     q = F.normalize(q.view(length, heads, 128), dim=-1, eps=1e-6) / math.sqrt(128)
     k = F.normalize(k.view(length, heads, 3, 128), dim=-1, eps=1e-6)
     v = v.view(length, heads, 3, 64)
-    beta, delta = F.linear(x, w["_beta_decay"]).float().split((heads * 3, heads), -1)
+    beta_raw = qkv[:, heads * 768 :] if w.get("_qkv_fused_bd") else F.linear(x, w["_beta_decay"])
+    beta, delta = beta_raw.float().split((heads * 3, heads), -1)
     beta = beta.reshape(length, heads, 3).sigmoid()
-    decay = torch.exp(-w["_expA"] * F.softplus(delta + w["attention.decay.dt_bias"].float()))
+    decay = torch.exp(-w["_expA"] * F.softplus(delta + w["_dt_bias"]))
     if FLASH:
         decay = decay.clamp_min(math.exp(-20.0))
     s = prev[1] if prev else q.new_zeros((heads, 128, 64))
     ys = []
     saved = []
-    fused = kernel is not None
-    if fused and cut is not None:
-        # One exact turn-boundary snapshot without a second MoE pass or
-        # materializing the recurrent state for every prompt position.
-        a, first = kernel.gdp(q[:cut], k[:cut], v[:cut], beta[:cut], decay[:cut], s)
-        b, s = kernel.gdp(q[cut:], k[cut:], v[cut:], beta[cut:], decay[cut:], first)
-        batch = torch.cat((a, b))
-        saved = [(joined[cut : cut + 3].clone(), first)]
-    elif fused:
-        batch, s = kernel.gdp(q, k, v, beta, decay, s, capture=checkpoint)
-        if checkpoint:
-            saved = [(joined[j + 1 : j + 4], s[j]) for j in range(length - 1)]
-            s = s[-1]
-    for t in range(0 if fused else length):
+    for t in range(length):
         s = s * decay[t, :, None, None]
         for j in range(3):
             key = k[t, :, j]
@@ -107,10 +138,11 @@ def gdp(x, w, prev, checkpoint, kernel=None, cut=None):
         ys.append((s * q[t, :, :, None]).sum(1))
         if (checkpoint and t < length - 1) or t + 1 == cut:
             saved.append((joined[t + 1 : t + 4], s))
-    y = (batch if fused else torch.stack(ys)) * F.silu(gate.float()).view(length, heads, 64)
+    y = torch.stack(ys) * F.silu(gate.float()).view(length, heads, 64)
     out = norm(y, w["attention.o_norm.weight"].view(heads, 64)).flatten(1)
+    res = project(out, w, "attention.wo")
     return (
-        project(out, w, "attention.wo").float(),
+        res if as_bf16 else res.float(),
         (joined[-3:].clone() if length > 4 else joined[-3:], s),
         saved,
     )
@@ -194,8 +226,20 @@ def pack_block(w, kind):
     """Pack compatible projections once, without changing DT files or precision."""
     names = ["wq", "wk", "wv"]
     if kind == "M":
-        names.append("wo_gate")
-        w["_beta_decay"] = torch.cat([w.pop("attention.w_" + n + ".weight") for n in ("beta", "decay")])
+        w["_dt_bias"] = w["attention.decay.dt_bias"].float().contiguous()
+        if FLASH:
+            names.append("wo_gate")
+            w["_beta_decay"] = torch.cat([w.pop("attention.w_" + n + ".weight") for n in ("beta", "decay")])
+        else:
+            names.extend(["wo_gate", "w_beta", "w_decay"])
+            w["_qkv_fused_bd"] = True
+    elif kind == "*":
+        if "attention.indexer.k_norm.weight" in w:
+            w["_idx_k_w"] = w["attention.indexer.k_norm.weight"].float().contiguous()
+            w["_idx_k_b"] = w["attention.indexer.k_norm.bias"].float().contiguous()
+        if "attention.indexer.q_input_norm.weight" in w:
+            w["_idx_q_w"] = w["attention.indexer.q_input_norm.weight"].float().contiguous()
+            w["_idx_q_b"] = w["attention.indexer.q_input_norm.bias"].float().contiguous()
     w["_qkv"] = (
         w.pop("attention._packed")
         if FLASH
@@ -205,13 +249,13 @@ def pack_block(w, kind):
         w["gate.weight"] = w["gate.weight"].float()
     for key in list(w):
         if key.endswith(".read_logit"):
-            w[key.removesuffix(".read_logit") + ".coeff"] = w[key].float().sigmoid()
+            w[key.removesuffix(".read_logit") + ".coeff"] = w[key].float().sigmoid().contiguous()
         elif key.endswith(".writer.write_logit"):
             prefix = key.removesuffix("write_logit")
-            w[prefix + "alpha"] = 2 * w[key].float().sigmoid()
-            w[prefix + "retain"] = 1 - 0.1 * torch.sigmoid(
+            w[prefix + "alpha"] = (2 * w[key].float().sigmoid()).contiguous()
+            w[prefix + "retain"] = (1 - 0.1 * torch.sigmoid(
                 -w[prefix + "discount.retention_logit"].float()
-            )
+            )).contiguous()
 
 
 class Decoder:
@@ -223,6 +267,7 @@ class Decoder:
         self.vision = None
         self.prefix = PrefixCache()
         self.mtp = None
+        self.draft_head = None
         self.attention_config = None
         self.chunk = min(capacity // 10, 12)
         if self.chunk < 2:
@@ -288,8 +333,11 @@ class Decoder:
     def options(self, mtp=True, vision=False, kv_bits=16, flash_attention=True, mtp_kv_bits=16):
         if not vision:
             self.vision = None
+        else:
+            self.draft_head = None
         if not mtp:
             self.mtp = None
+            self.draft_head = None
             self.cache.release_mtp()
         if mtp and self.mtp is None:
             with Part(self.folder, "core") as part:
@@ -335,16 +383,38 @@ class Decoder:
             prefix_bytes=0,
         )
 
-    def plan_moe(self, x, w, layer, mtp=False):
+    def plan_moe(self, x, w, layer, mtp=False, as_bf16=False):
         logits = F.linear(x.float(), w["gate.weight"])
         scores = logits.sigmoid()
         ids = ((logits if FLASH else scores) + w["router_biases"]).topk(10, -1).indices
         probs = scores.gather(1, ids)
-        probs = (3.16 * probs / probs.sum(-1, keepdim=True)).unsqueeze(-1)
+        probs = (3.16 * probs / probs.sum(-1, keepdim=True))
         latent = project(x, w, "routed_expert_down_proj")
         if not mtp:
             self.kernel.set_layer(layer)
         key = (layer, mtp)
+        stride = self.cache.stride(mtp)
+        if (
+            key in self.cache.direct
+            and len(x) <= 4
+            and stride in self.kernel.decode_fns
+            and getattr(self, "calibration", None) is None
+        ):
+            self.cache.record_routes(mtp, ids.numel(), ids.numel(), 0, 0)
+            spans, src, dst = self.kernel.pack_routes(ids)
+            bank = self.cache.banks[key]
+            probs_c = probs.contiguous()
+
+            def run_direct():
+                out = self.kernel.moe_decode(
+                    bank, spans, src, dst, ids.numel(), latent, probs_c, w["routed_expert_norm.weight"]
+                )
+                res = project(out, w, "routed_expert_up_proj")
+                return res if as_bf16 else res.float()
+
+            return run_direct
+
+        probs = probs.unsqueeze(-1)
         capacity = self.cache.bank_sizes.get(key, self.cache.capacity)
         grouped = (FLASH and key not in self.cache.direct) or ids.numel() > min(
             120, len(self.cache.ring[0])
@@ -382,8 +452,9 @@ class Decoder:
                 if getattr(self, "calibration", None) is not None and not mtp:
                     self.calibration(layer, latent, ids, probs, self.kernel.last_hidden)
             out = (pairs * probs).sum(1)
-            out = norm(out, w["routed_expert_norm.weight"])
-            return project(out, w, "routed_expert_up_proj").float()
+            out = norm(out, w["routed_expert_norm.weight"], kernel=self.kernel)
+            res = project(out, w, "routed_expert_up_proj")
+            return res if as_bf16 else res.float()
 
         return run
 
@@ -392,49 +463,91 @@ class Decoder:
             raise ValueError("Invalid prefix snapshot position")
         r = embeddings.float()[:, None, :].expand(-1, 3, -1)
         rollback = [{} for _ in range(len(embeddings) - 1)] if checkpoint else ([{}] if cut else [])
+        calibrating = getattr(self, "calibration", None) is not None
+        fast_decode = len(embeddings) <= 4 and not calibrating and self.cache.main_stride in self.kernel.decode_fns
         for block, (i, kind, mode, w) in enumerate(self.blocks):
             if self.stats.get("phase") == "prefill":
                 self.stats["block"] = block + 1
                 self.stats["blocks"] = len(self.blocks)
+            qkv = None
             if mode == "E":
-                shortcut = read_streams(r, w, "shortcut_moe_reader", "shortcut_moe_pre_norm")
-                run = self.plan_moe(shortcut, w, i)
-            x = read_streams(r, w, "attention_connection.reader", "attention_norm")
+                shortcut = read_streams(r, w, "shortcut_moe_reader", "shortcut_moe_pre_norm", self.kernel)
+                key = (i, False)
+                if (
+                    fast_decode
+                    and key not in self.cache.direct
+                    and not FLASH
+                    and self.cache.bank_sizes.get(key, self.cache.capacity) >= len(embeddings) * 10
+                ):
+                    # Overlap async route D2H + CPU cache schedule with probs/latent/attention QKV.
+                    logits = F.linear(shortcut.float(), w["gate.weight"])
+                    scores = logits.sigmoid()
+                    ids = (scores + w["router_biases"]).topk(10, -1).indices
+                    fetched = self.cache.fetch_ids_async(ids)
+                    probs = scores.gather(1, ids)
+                    probs = (3.16 * probs / probs.sum(-1, keepdim=True)).contiguous()
+                    latent = project(shortcut, w, "routed_expert_down_proj")
+                    x = read_streams(r, w, "attention_connection.reader", "attention_norm", self.kernel)
+                    qkv = F.linear(x, w["_qkv"])
+                    ready = self.cache.schedule_decode(i, fetched, False)
+                    n_routes = ids.numel()
+
+                    def run(ready=ready, latent=latent, probs=probs, w=w, i=i, n_routes=n_routes):
+                        bank, spans, dst, src, _ = ready()
+                        out = self.kernel.moe_decode(
+                            bank, spans, src, dst, n_routes, latent, probs, w["routed_expert_norm.weight"]
+                        )
+                        res = project(out, w, "routed_expert_up_proj")
+                        self.cache.mark_layer_done(i, False)
+                        return res
+                else:
+                    run = self.plan_moe(shortcut, w, i, as_bf16=True)
+                    x = read_streams(r, w, "attention_connection.reader", "attention_norm", self.kernel)
+            else:
+                x = read_streams(r, w, "attention_connection.reader", "attention_norm", self.kernel)
             if kind == "M":
-                y, state[i], backup = gdp(x, w, state.get(i), checkpoint, self.kernel, cut)
+                y, state[i], backup = gdp(x, w, state.get(i), checkpoint, self.kernel, cut, qkv=qkv, as_bf16=True)
                 if rollback:
                     for point, pair in zip(rollback, backup, strict=True):
                         point[i] = pair
             else:
-                y, state[i] = mqa(x, w, state.get(i))
+                y, state[i] = mqa(x, w, state.get(i), qkv=qkv, as_bf16=True)
                 if checkpoint:
                     for j, point in enumerate(rollback):
                         point[i] = trim_attention(state[i], len(rollback) - j)
                 elif cut:
                     record = trim_attention(state[i], len(embeddings) - cut)
                     rollback[0][i] = tuple(t.clone() for t in record)
-            r = write_streams(r, w, "attention_connection", y)
+            r = write_streams(r, w, "attention_connection", y, self.kernel)
             if mode in ("E", "-"):
-                x = read_streams(r, w, "ffn_connection.reader", "ffn_norm")
+                x = read_streams(r, w, "ffn_connection.reader", "ffn_norm", self.kernel)
                 if mode == "E":
-                    y = dense(x, w, "shared_experts", self.kernel) + run()
+                    y_shared = dense(x, w, "shared_experts", self.kernel, as_bf16=True)
+                    y_moe = run()
+                    r = write_streams(r, w, "ffn_connection", y_shared, self.kernel, add=y_moe)
                 else:
-                    y = dense(x, w, "ffn.ffn", self.kernel)
-                r = write_streams(r, w, "ffn_connection", y)
-        return read_streams(r, self.w, "wide_residual_readout", "norm"), rollback
+                    y = dense(x, w, "ffn.ffn", self.kernel, as_bf16=True)
+                    r = write_streams(r, w, "ffn_connection", y, self.kernel)
+        return read_streams(r, self.w, "wide_residual_readout", "norm", self.kernel), rollback
 
     def draft(self, embedding, hidden, prev):
         w = self.mtp
-        e = norm(embedding, w["mtp_norm_e.weight"])
-        h = norm(hidden, w["mtp_norm_h.weight"])
+        e = norm(embedding, w["mtp_norm_e.weight"], kernel=self.kernel)
+        h = norm(hidden, w["mtp_norm_h.weight"], kernel=self.kernel)
         x = project(torch.cat([e, h], 1), w, "mtp_linear")
-        work = None if FLASH else self.plan_moe(norm(x, w["shortcut_moe_pre_norm.weight"]), w, 0, True)
-        a, kv = mqa(norm(x, w["attention_norm.weight"]), w, prev)
+        work = None if FLASH else self.plan_moe(
+            norm(x, w["shortcut_moe_pre_norm.weight"], kernel=self.kernel), w, 0, True
+        )
+        a, kv = mqa(norm(x, w["attention_norm.weight"], kernel=self.kernel), w, prev)
         r = x.float() + a
-        ff = norm(r, w["ffn_norm.weight"])
+        ff = norm(r, w["ffn_norm.weight"], kernel=self.kernel)
         if work is None:
             work = self.plan_moe(ff, w, 0, True)
-        return norm(r + dense(ff, w, "shared_experts", self.kernel) + work(), w["mtp_norm.weight"]), kv
+        return norm(
+            r + dense(ff, w, "shared_experts", self.kernel) + work(),
+            w["mtp_norm.weight"],
+            kernel=self.kernel,
+        ), kv
 
     def embed(self, ids):
         if FLASH:
@@ -446,6 +559,33 @@ class Decoder:
 
     def logits(self, h):
         return project(h, self.w, "output").float()
+
+    def build_draft_head(self):
+        """Build compact INT4-g64 draft LM head (reranked with exact BF16) after expert preload."""
+        if FLASH or self.mtp is None or self.vision is not None or self.draft_head is not None:
+            return
+        w_out = self.w.get("output.weight")
+        if w_out is None or w_out.shape[1] % 64:
+            return
+        from .memory import headroom
+        import psutil
+
+        free, _ = headroom(self.stats)
+        avail = psutil.virtual_memory().available
+        if free < 2.2 * 1024**3 or avail < 4.2 * 1024**3:
+            return
+        try:
+            self.draft_head = self.kernel.quantize_draft_head(w_out)
+        except torch.cuda.OutOfMemoryError:
+            self.draft_head = None
+            torch.cuda.empty_cache()
+
+    def draft_argmax(self, h, thinking=False):
+        if self.draft_head is not None:
+            return self.kernel.draft_argmax(self.draft_head, self.w["output.weight"], h, thinking)
+        from .generate import sample
+
+        return sample(self.logits(h)[0], 0, 1.0, 0.0, thinking)
 
 
 # Original name kept for the standalone Nano benchmark.

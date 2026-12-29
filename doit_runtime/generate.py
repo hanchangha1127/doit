@@ -308,7 +308,10 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
                     draft, scratch_state = model.draft(
                         model.embed([guesses[-1]]), draft[-1:], scratch_state
                     )
-                guess = sample(model.logits(draft[-1:])[0], 0, 1.0, 0.0, in_thought)
+                if getattr(model, "draft_head", None) is not None:
+                    guess = model.draft_argmax(draft[-1:], in_thought)
+                else:
+                    guess = sample(model.logits(draft[-1:])[0], 0, 1.0, 0.0, in_thought)
                 guesses.append(guess)
                 if guess == 2:
                     break
@@ -324,10 +327,25 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
         h, checkpoints = model.forward(model.embed([token, *guesses]), state, checkpoint=bool(guesses))
         logits = model.logits(h)
         accepted = 0
+        greedy_ids = None
+        if temp == 0 and guesses and not (effort != "off" and not stats["generated"]):
+            # Batch target greedy argmax in-place into one GPU->CPU sync unless thinking ends.
+            t35 = logits[:, 35].clone() if thinking else None
+            logits[:, :2] = -torch.inf
+            logits[:, 3:1000] = -torch.inf
+            if thinking:
+                logits[:, 35] = t35
+            greedy_ids = logits.argmax(-1).tolist()
         for j, candidate in enumerate(guesses):
             if cancelled.is_set():
                 return "cancelled"
-            actual = pick(logits[j])
+            if greedy_ids is not None:
+                actual = greedy_ids[j]
+                if actual == 35:
+                    logits[:, 35] = -torch.inf
+                    greedy_ids = None
+            else:
+                actual = pick(logits[j])
             stats["verified_candidates"] += 1
             stats["verified_by_position"][j] += 1
             if actual != candidate:
@@ -340,7 +358,7 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
             if push(actual):
                 return "stop" if actual == 2 else "length"
         else:
-            actual = pick(logits[accepted])
+            actual = greedy_ids[accepted] if greedy_ids is not None else pick(logits[accepted])
 
         # First disagreement or the bonus after accepting every guess.
         token = actual

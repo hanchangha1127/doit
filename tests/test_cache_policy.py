@@ -154,6 +154,30 @@ class CachePolicyTests(unittest.TestCase):
             self.assertEqual(bench.dispatch(table, [0, 2, 2], policy, "reserve"), (1, 1))
             self.assertEqual(bench.dispatch(table, [0, 2, 2], policy, "reserve"), (3, 0))
 
+    def test_last_evicted_maps_old_rows(self):
+        for policy in ("adaptive", "slow", "lru"):
+            table = Residency(3)
+            table.reserve([10, 20, 30], policy)
+            self.assertEqual(table.last_evicted, {})
+            before = dict(table.order)
+            rows, missing, hits = table.reserve([31, 32], policy)
+            self.assertEqual(hits, 0)
+            self.assertEqual(len(missing), 2)
+            expected = {
+                row: expert for expert, row in before.items() if expert not in table.order
+            }
+            self.assertEqual(table.last_evicted, expected)
+            self.assertEqual(len(expected), 2)
+            # A pure hit must not carry stale eviction information.
+            table.reserve([31, 32, 31], policy)
+            self.assertEqual(table.last_evicted, {})
+            # Invalid working sets are rejected before the table changes.
+            saved = dict(table.order)
+            with self.assertRaises(ValueError):
+                table.reserve(range(4), policy)
+            self.assertEqual(table.order, saved)
+            self.assertEqual(table.last_evicted, {})
+
     def test_per_bank_distinct_boundaries(self):
         for policy in ("slow", "adaptive"):
             for length, distinct, expected in (

@@ -151,7 +151,7 @@ Use `Content-Type: application/json` and `{}` for control POSTs. Settings change
 
 ## 6. Verification and performance
 
-Run `python -m unittest discover -s tests -v` with the runtime environment. For a GPU-only diagnostic, run `python validate_gpu.py --model-dir PATH` while the server is stopped. It checks the grouped expert path, compares the recurrent kernel with the PyTorch loop, and exercises index reads through 1M positions for one layer. Use `python bench_http.py` against an idle running server for the 2,463-token prompt check. The benchmark is an actual local request. Run `bench_nano.py` only with the server unloaded. See [benchmarks](docs/benchmarks.md) for the offline trace experiment and the limits of these measurements.
+Run `python -m unittest discover -s tests -v` with the runtime environment. For GPU-only diagnostics, run `python validate_gpu.py --model-dir PATH` and `python validate_decode_gpu.py` while the server is stopped. The first checks the grouped expert path, compares the recurrent kernel with the PyTorch loop, and exercises index reads through 1M positions for one layer. The second checks the fused decode kernels, GDP preprocessing and gating, INT4 draft scan with BF16 reranking, and Native/Q3/Q2/Q1 expert dispatch at M=1 and M=4. Use `python bench_http.py` against an idle running server for the 2,463-token prompt check. The benchmark is an actual local request. Run `bench_nano.py` only with the server unloaded. See [benchmarks](docs/benchmarks.md) for the offline trace experiment and the limits of these measurements.
 
 ## 7. Publishing
 
