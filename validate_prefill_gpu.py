@@ -49,14 +49,30 @@ def main():
             ref = torch.full((ids.numel(), width), torch.nan, dtype=torch.float32, device="cuda")
             actual = torch.full_like(ref, torch.nan)
             apply_group(kernel, bank, active, pairs, slots, latent, ref, preferred=16)
-            apply_group(kernel, bank, active, pairs, slots, latent, actual)
+            # 1. Exact scalar path must match packed FP32 reference bit-for-bit.
+            apply_group(kernel, bank, active, pairs, slots, latent, actual, exact=True)
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
-            # Two independent transfers, with their own zero-based row maps.
             actual.fill_(torch.nan)
             for batch in (active[::2], active[1::2]):
-                apply_group(kernel, staged[batch], batch, pairs, None, latent, actual)
+                apply_group(kernel, staged[batch], batch, pairs, None, latent, actual, exact=True)
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
-        print(name, suffix, "prefill gather, scatter and staged tails match exactly", flush=True)
+            # 2. Default path (WMMA on dense spans when gfx11) must match BF16 GEMM accuracy
+            #    and be identical across split transfers.
+            actual.fill_(torch.nan)
+            apply_group(kernel, bank, active, pairs, slots, latent, actual)
+            assert torch.isfinite(actual).all()
+            rel = float((actual - ref).abs().mean() / ref.abs().mean().clamp_min(1e-6))
+            cos = float(torch.nn.functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0))
+            assert rel < 5e-3 and cos > 0.99995, f"{name} {suffix} tok={tokens}: rel={rel:.2e} cos={cos:.6f}"
+            split_out = torch.full_like(ref, torch.nan)
+            for batch in (active[::2], active[1::2]):
+                apply_group(kernel, staged[batch], batch, pairs, None, latent, split_out)
+            # Note: split groups can cross the WMMA density threshold differently than the full group,
+            # so compare split outputs against ref within the same tight BF16 bound (or exact when equal).
+            s_rel = float((split_out - ref).abs().mean() / ref.abs().mean().clamp_min(1e-6))
+            s_cos = float(torch.nn.functional.cosine_similarity(split_out.flatten(), ref.flatten(), dim=0))
+            assert s_rel < 5e-3 and s_cos > 0.99995, f"{name} {suffix} split tok={tokens}: rel={s_rel:.2e} cos={s_cos:.6f}"
+        print(name, suffix, "prefill exact + WMMA gather, scatter and staged tails OK", flush=True)
         del kernel, bank, staged
 
 

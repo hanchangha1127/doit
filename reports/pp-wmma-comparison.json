@@ -1,0 +1,275 @@
+{
+  "baseline_commit": "0327379edbec85b297fbbe35eb9e3fc15ba3dfc1",
+  "comparison": "alternating fresh processes on the same machine state",
+  "settings": {
+    "os": "Windows",
+    "gpu": "AMD Radeon 8060S Graphics",
+    "kv_bits": 16,
+    "mtp_depth": 3,
+    "thinking": "off",
+    "sampling": "greedy",
+    "tile_cap": 4096
+  },
+  "note": "Curated alternating-run summary. Independent review reruns are stored separately as pp-wmma-nano-*.json.",
+  "profiles": {
+    "nano_q1": {
+      "placement": "100% GPU resident, zero expert disk reads",
+      "runs_per_revision": 2,
+      "rows": [
+        {
+          "case": "document",
+          "baseline": {
+            "ttft_s": 12.329,
+            "pp_tps": 328.38,
+            "tg_tps": 10.1
+          },
+          "updated": {
+            "ttft_s": 5.567,
+            "pp_tps": 727.59,
+            "tg_tps": 12.22
+          },
+          "sha_match": true
+        },
+        {
+          "case": "decode",
+          "baseline": {
+            "ttft_s": 0.317,
+            "pp_tps": 84.24,
+            "tg_tps": 24.91
+          },
+          "updated": {
+            "ttft_s": 0.284,
+            "pp_tps": 93.95,
+            "tg_tps": 26.52
+          },
+          "sha_match": true
+        },
+        {
+          "case": "repeat-decode",
+          "baseline": {
+            "ttft_s": 0.011,
+            "pp_tps": 0.0,
+            "tg_tps": 25.92
+          },
+          "updated": {
+            "ttft_s": 0.011,
+            "pp_tps": 0.0,
+            "tg_tps": 25.93
+          },
+          "sha_match": true
+        },
+        {
+          "case": "repeat-document",
+          "baseline": {
+            "ttft_s": 0.024,
+            "pp_tps": 0.0,
+            "tg_tps": 9.96
+          },
+          "updated": {
+            "ttft_s": 0.023,
+            "pp_tps": 0.0,
+            "tg_tps": 10.53
+          },
+          "sha_match": true
+        },
+        {
+          "case": "branch",
+          "baseline": {
+            "ttft_s": 0.235,
+            "pp_tps": 66.0,
+            "tg_tps": 20.36
+          },
+          "updated": {
+            "ttft_s": 0.217,
+            "pp_tps": 71.73,
+            "tg_tps": 21.18
+          },
+          "sha_match": true
+        },
+        {
+          "case": "repeat-branch",
+          "baseline": {
+            "ttft_s": 0.023,
+            "pp_tps": 0.0,
+            "tg_tps": 19.67
+          },
+          "updated": {
+            "ttft_s": 0.023,
+            "pp_tps": 0.0,
+            "tg_tps": 20.11
+          },
+          "sha_match": true
+        }
+      ]
+    },
+    "nano_q3": {
+      "placement": "13,137 GPU slots plus about 1,420 RAM slots",
+      "runs_per_revision": 1,
+      "rows": [
+        {
+          "case": "document",
+          "baseline": {
+            "ttft_s": 12.3,
+            "pp_tps": 329.13,
+            "tg_tps": 7.2
+          },
+          "updated": {
+            "ttft_s": 5.943,
+            "pp_tps": 681.43,
+            "tg_tps": 9.73
+          }
+        },
+        {
+          "case": "decode",
+          "baseline": {
+            "ttft_s": 0.309,
+            "pp_tps": 86.28,
+            "tg_tps": 20.26
+          },
+          "updated": {
+            "ttft_s": 0.31,
+            "pp_tps": 85.78,
+            "tg_tps": 22.35
+          }
+        },
+        {
+          "case": "repeat-decode",
+          "baseline": {
+            "ttft_s": 0.009,
+            "pp_tps": 0.0,
+            "tg_tps": 21.64
+          },
+          "updated": {
+            "ttft_s": 0.01,
+            "pp_tps": 0.0,
+            "tg_tps": 22.97
+          }
+        },
+        {
+          "case": "repeat-document",
+          "baseline": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 9.37
+          },
+          "updated": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 10.15
+          }
+        },
+        {
+          "case": "branch",
+          "baseline": {
+            "ttft_s": 0.252,
+            "pp_tps": 61.39,
+            "tg_tps": 19.82
+          },
+          "updated": {
+            "ttft_s": 0.242,
+            "pp_tps": 63.94,
+            "tg_tps": 21.43
+          }
+        },
+        {
+          "case": "repeat-branch",
+          "baseline": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 20.54
+          },
+          "updated": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 22.27
+          }
+        }
+      ]
+    },
+    "nano_native": {
+      "placement": "240 GPU slots per bank, internal NVMe expert copy",
+      "runs_per_revision": 2,
+      "rows": [
+        {
+          "case": "document",
+          "baseline": {
+            "ttft_s": 12.815,
+            "pp_tps": 315.9,
+            "tg_tps": 3.74
+          },
+          "updated": {
+            "ttft_s": 8.855,
+            "pp_tps": 457.47,
+            "tg_tps": 3.99
+          }
+        },
+        {
+          "case": "decode",
+          "baseline": {
+            "ttft_s": 0.715,
+            "pp_tps": 36.88,
+            "tg_tps": 8.56
+          },
+          "updated": {
+            "ttft_s": 0.624,
+            "pp_tps": 42.23,
+            "tg_tps": 9.36
+          }
+        },
+        {
+          "case": "repeat-decode",
+          "baseline": {
+            "ttft_s": 0.009,
+            "pp_tps": 0.0,
+            "tg_tps": 12.77
+          },
+          "updated": {
+            "ttft_s": 0.009,
+            "pp_tps": 0.0,
+            "tg_tps": 13.88
+          }
+        },
+        {
+          "case": "repeat-document",
+          "baseline": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 3.01
+          },
+          "updated": {
+            "ttft_s": 0.022,
+            "pp_tps": 0.0,
+            "tg_tps": 4.25
+          }
+        },
+        {
+          "case": "branch",
+          "baseline": {
+            "ttft_s": 0.939,
+            "pp_tps": 16.59,
+            "tg_tps": 11.33
+          },
+          "updated": {
+            "ttft_s": 0.83,
+            "pp_tps": 18.4,
+            "tg_tps": 10.25
+          }
+        },
+        {
+          "case": "repeat-branch",
+          "baseline": {
+            "ttft_s": 0.021,
+            "pp_tps": 0.0,
+            "tg_tps": 21.47
+          },
+          "updated": {
+            "ttft_s": 0.021,
+            "pp_tps": 0.0,
+            "tg_tps": 23.14
+          }
+        }
+      ],
+      "first_document_host_wait_s": 4.33
+    }
+  }
+}

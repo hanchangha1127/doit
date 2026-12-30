@@ -163,7 +163,7 @@ python validate_prefill_gpu.py --root /models --variant flash
 python bench_kv_gather.py --output kv.json
 ```
 
-`--root` expects a parent directory containing the standard DT folder names. The prefill checks compare fused and staged expert outputs with the reference path. Attention checks cover mixed GPU and host pages, rollback, BF16, FP8 and FP4. The synthetic 1M-position check covers one layer. End-to-end 1M quality and speed remain unverified.
+`--root` expects a parent directory containing the standard DT folder names. The prefill checks compare exact scalar and WMMA fused outputs with the reference path, including split transfers. Attention checks cover mixed GPU and host pages, rollback, BF16, FP8 and FP4, plus dense, indexed and gathered split-K batches. `validate_gpu.py` also compares the fused BF16 indexer reduction with the paged reference. The synthetic 1M-position check covers one layer. End-to-end 1M quality and speed remain unverified.
 
 Use `bench_inference.py` to compare new documents, repeated prompts, different questions on the same document and 96-token generation. It runs an isolated local benchmark, records answer hashes and reports both PP and TG. Set `--expert-dir` to an existing verified expert copy for storage comparisons. Use a fixed slot count on both revisions to hold cache capacity constant. Default automatic placement prioritizes MTP. The optional `--no-prefix` switch disables live prompt admission. Check `prefix_tokens`, `prefill_bytes` and `prefill_wait_s` alongside TTFT. PP reports zero for full reuse.
 
@@ -174,7 +174,7 @@ python smoke_quant.py --bits 3 --report nano-smoke.json
 python smoke_flash_quant.py --bits 3 --report flash-smoke.json
 ```
 
-With the server loaded, use `bench_http.py` for the Nano HTTP check or `bench_flash_prefill.py --document` for Flash. Run `bench_nano.py` and other direct GPU tools only after unloading the worker. See [measurements and reproducibility notes](docs/benchmarks.md#prefill-and-prefix-reuse).
+With the server loaded, use `bench_http.py` for the Nano HTTP check or `bench_flash_prefill.py --document` for Flash. Run `bench_nano.py` and other direct GPU tools only after unloading the worker. See [measurements and reproducibility notes](docs/benchmarks.md#wmma-prefill-and-vectorized-kernels).
 
 ## 7. Publishing
 

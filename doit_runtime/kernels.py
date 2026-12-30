@@ -48,10 +48,12 @@ def compile_hip(src, defines=()):
         rtc.hiprtcCreateProgram(c.byref(prog), src, b"mxfp4.hip", 0, None, None),
         "hiprtcCreateProgram",
     )
+    gfx_gen = 11 if arch.startswith("gfx11") else 12
     try:
         args = [
             b"--gpu-architecture=" + arch.encode(),
             b"-O3",
+            f"-DDT_GFX={gfx_gen}".encode(),
             *defines,
         ]
         status = rtc.hiprtcCompileProgram(prog, len(args), (c.c_char_p * len(args))(*args))
@@ -94,6 +96,9 @@ class Wave32:
         self._gdp_heads = 40 if FLASH else 24
         self.last_hidden = None
         self._mqa_heads = 32 if FLASH else 16
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        self._gfx_gen = 11 if arch.startswith("gfx11") else 12
+        self._prefill_meta_ring = None
 
         expert_src = b"\n".join(
             Path(__file__).with_name(name).read_bytes() for name in ("mxfp4.hip", "prefill.hip")
@@ -124,6 +129,7 @@ class Wave32:
         self.write_streams_fn = P()
         self.gdp_prep_fn = P()
         self.gdp_gate_norm_fn = P()
+        self.indexer_reduce_fn = P()
         self.pack_routes_fn = P()
         self.moe_reduce_norm_fn = P()
         self.quant_draft_head_fn = P()
@@ -138,6 +144,7 @@ class Wave32:
             (self.write_streams_fn, b"write_streams_bf16"),
             (self.gdp_prep_fn, b"gdp_prep"),
             (self.gdp_gate_norm_fn, b"gdp_gate_norm"),
+            (self.indexer_reduce_fn, b"indexer_reduce"),
             (self.pack_routes_fn, b"pack_routes_gpu"),
             (self.moe_reduce_norm_fn, b"moe_reduce_norm"),
             (self.quant_draft_head_fn, b"quantize_int4_g64"),
@@ -152,6 +159,9 @@ class Wave32:
         self._w1_rows_per_block = 256 // self._w1_lanes
         self.decode_fns = {STRIDE: (g32_w1, g32_w2)}
         self.prefill_fns = {STRIDE: self._prefill_functions(self.module)}
+        self.prefill_wmma_fns = {}
+        if self._gfx_gen == 11 and self._hidden % 128 == 0 and self._latent % 128 == 0:
+            self.prefill_wmma_fns[STRIDE] = self._prefill_wmma_functions(self.module)
         # Reusable decode scratch tensors (M <= 4, N <= 64) to avoid per-layer allocations.
         self._dec_hid = torch.empty((64, self._hidden), device="cuda", dtype=torch.float32)
         self._dec_pairs = torch.empty((64, self._latent), device="cuda", dtype=torch.float32)
@@ -167,12 +177,35 @@ class Wave32:
         self.pack_fn = P()
         check(hip.hipModuleGetFunction(c.byref(self.pack_fn), self.module, b"pack_fp_kv"), "pack_fp_kv")
         self.flash_fns = {}
+        self.flash_wmma_fns = {}
+        self.flash_splitk_fns = {}
+        self.flash_splitk_merge_fn = None
         for kv_bits in (16, 8, 4):
             fn = P()
             check(
                 hip.hipModuleGetFunction(c.byref(fn), self.module, f"flash_{kv_bits}".encode()), "flash"
             )
             self.flash_fns[kv_bits] = fn
+        if self._gfx_gen == 11 and self._mqa_heads % 16 == 0:
+            for kv_bits in (16, 8, 4):
+                wfn, sfn = P(), P()
+                check(
+                    hip.hipModuleGetFunction(c.byref(wfn), self.module, f"flash_wmma_{kv_bits}".encode()),
+                    "flash_wmma",
+                )
+                check(
+                    hip.hipModuleGetFunction(c.byref(sfn), self.module, f"flash_splitk_{kv_bits}".encode()),
+                    "flash_splitk",
+                )
+                self.flash_wmma_fns[kv_bits] = wfn
+                self.flash_splitk_fns[kv_bits] = sfn
+            self.flash_splitk_merge_fn = P()
+            check(
+                hip.hipModuleGetFunction(c.byref(self.flash_splitk_merge_fn), self.module, b"flash_splitk_merge"),
+                "flash_splitk_merge",
+            )
+            self._flash_pa = torch.empty(32 * 16 * 256, device="cuda", dtype=torch.float32)
+            self._flash_pm = torch.empty(32 * 16 * 2, device="cuda", dtype=torch.float32)
         self.packed_fns = {}
         for name, pack in (
             (b"expert_four", 4), (b"expert_eight", 8), (b"expert_sixteen", 16),
@@ -247,6 +280,8 @@ class Wave32:
                 check(hip.hipModuleGetFunction(c.byref(qw2), self.quant_module, b"expert_g32_w2"), "q g32 w2")
                 self.decode_fns[self._main_stride] = (qw1, qw2)
                 self.prefill_fns[self._main_stride] = self._prefill_functions(self.quant_module)
+                if self._gfx_gen == 11 and self._hidden % 128 == 0 and self._latent % 128 == 0:
+                    self.prefill_wmma_fns[self._main_stride] = self._prefill_wmma_functions(self.quant_module)
 
     def _prefill_functions(self, module):
         first, second = P(), P()
@@ -254,7 +289,13 @@ class Wave32:
             check(self.hip.hipModuleGetFunction(c.byref(fn), module, name), name.decode())
         return first, second
 
-    def prefill_part(self, bank, spans, positions, latent, result):
+    def _prefill_wmma_functions(self, module):
+        first, second = P(), P()
+        for fn, name in ((first, b"prefill_wmma_w1"), (second, b"prefill_wmma_w2")):
+            check(self.hip.hipModuleGetFunction(c.byref(fn), module, name), name.decode())
+        return first, second
+
+    def prefill_part(self, bank, spans, positions, latent, result, *, wmma=False):
         """Compute a disjoint subset of the prompt routes directly into result."""
         n = positions.numel()
         if (
@@ -270,8 +311,14 @@ class Wave32:
                        for t in (bank, spans, positions, latent, result))
         ):
             raise ValueError("Invalid grouped prefill inputs")
-        first, second = self.prefill_fns[bank.shape[1]]
-        hidden = torch.empty((n, self._hidden), device=latent.device, dtype=torch.float32)
+        if wmma:
+            first, second = self.prefill_wmma_fns[bank.shape[1]]
+            hidden = torch.empty((n, self._hidden), device=latent.device, dtype=torch.bfloat16)
+            row_div = 128
+        else:
+            first, second = self.prefill_fns[bank.shape[1]]
+            hidden = torch.empty((n, self._hidden), device=latent.device, dtype=torch.float32)
+            row_div = 32
         stream = P(torch.cuda.current_stream().cuda_stream)
         escapes = P(self.escapes.data_ptr() if self.escapes is not None else 0)
         for fn, src, dst in ((first, latent, hidden), (second, hidden, result)):
@@ -279,7 +326,7 @@ class Wave32:
             ptrs = (P * len(params))(*(c.addressof(p) for p in params))
             check(
                 self.hip.hipModuleLaunchKernel(
-                    fn, dst.shape[1] // 32, len(spans), 1, 256, 1, 1, 0, stream, ptrs, None,
+                    fn, dst.shape[1] // row_div, len(spans), 1, 256, 1, 1, 0, stream, ptrs, None,
                 ),
                 "prefill_part",
             )
@@ -356,13 +403,58 @@ class Wave32:
         elif columns < n:
             raise ValueError("Not enough causal keys")
         out = torch.empty_like(q)
-        params = [P(t.data_ptr()) for t in (q, k, v)] + [
-            P(ids.data_ptr() if ids is not None else 0),
-            P(out.data_ptr()),
-            I(n),
-            I(columns),
-            I(k.stride(0) * k.element_size()),
-            I(mode),
+        step_bytes = k.stride(0) * k.element_size()
+        ids_ptr = P(ids.data_ptr() if ids is not None else 0)
+        stream = P(torch.cuda.current_stream().cuda_stream)
+        if bits in self.flash_wmma_fns and columns >= 64:
+            bpq = self._mqa_heads // 16
+            if n * bpq <= 16:
+                if columns >= 128:
+                    nsplits = min(16, 32 // (n * bpq), columns // 64)
+                    if nsplits >= 2:
+                        p1 = [
+                            P(q.data_ptr()), P(k.data_ptr()), P(v.data_ptr()), ids_ptr,
+                            P(self._flash_pa.data_ptr()), P(self._flash_pm.data_ptr()),
+                            I(n), I(columns), I(step_bytes), I(mode), I(nsplits),
+                        ]
+                        pt1 = (P * len(p1))(*(c.addressof(p) for p in p1))
+                        check(
+                            self.hip.hipModuleLaunchKernel(
+                                self.flash_splitk_fns[bits],
+                                n * bpq, nsplits, 1, 256, 1, 1, 0, stream, pt1, None,
+                            ),
+                            "flash_splitk",
+                        )
+                        p2 = [
+                            P(self._flash_pa.data_ptr()), P(self._flash_pm.data_ptr()),
+                            P(out.data_ptr()), I(nsplits),
+                        ]
+                        pt2 = (P * len(p2))(*(c.addressof(p) for p in p2))
+                        check(
+                            self.hip.hipModuleLaunchKernel(
+                                self.flash_splitk_merge_fn,
+                                n * self._mqa_heads, 1, 1, 256, 1, 1, 0, stream, pt2, None,
+                            ),
+                            "flash_splitk_merge",
+                        )
+                        return out.flatten(1)
+            else:
+                params = [
+                    P(q.data_ptr()), P(k.data_ptr()), P(v.data_ptr()), ids_ptr,
+                    P(out.data_ptr()), I(n), I(columns), I(step_bytes), I(mode),
+                ]
+                ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+                check(
+                    self.hip.hipModuleLaunchKernel(
+                        self.flash_wmma_fns[bits],
+                        n * bpq, 1, 1, 256, 1, 1, 0, stream, ptrs, None,
+                    ),
+                    "flash_wmma",
+                )
+                return out.flatten(1)
+        params = [
+            P(q.data_ptr()), P(k.data_ptr()), P(v.data_ptr()), ids_ptr,
+            P(out.data_ptr()), I(n), I(columns), I(step_bytes), I(mode),
         ]
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
@@ -375,13 +467,35 @@ class Wave32:
                 1,
                 1,
                 0,
-                P(torch.cuda.current_stream().cuda_stream),
+                stream,
                 ptrs,
                 None,
             ),
             "flash_attention",
         )
         return out.flatten(1)
+
+    def indexer_reduce(self, raw_bf16, weight, base_pos, first_end):
+        if not raw_bf16.is_contiguous():
+            raw_bf16 = raw_bf16.contiguous()
+        if not weight.is_contiguous():
+            weight = weight.contiguous()
+        nq, h_idx, length = raw_bf16.shape
+        out = torch.empty((nq, length), device=raw_bf16.device, dtype=torch.float32)
+        params = [
+            P(raw_bf16.data_ptr()), P(weight.data_ptr()), P(out.data_ptr()),
+            I(nq), I(h_idx), I(length), I(base_pos), I(first_end),
+        ]
+        ptrs = (P * len(params))(*(c.addressof(p) for p in params))
+        check(
+            self.hip.hipModuleLaunchKernel(
+                self.indexer_reduce_fn,
+                (length + 255) // 256, nq, 1, 256, 1, 1, 0,
+                P(torch.cuda.current_stream().cuda_stream), ptrs, None,
+            ),
+            "indexer_reduce",
+        )
+        return out
 
     def convolution(self, joined, coeff):
         length = len(joined) - 3
@@ -447,7 +561,7 @@ class Wave32:
         check(
             self.hip.hipModuleLaunchKernel(
                 self.gdp_fn,
-                heads * 64 // 8,  # Eight wave32 value channels per block.
+                heads * 2,  # Two blocks per head, 4 value channels per wave32.
                 1,
                 1,
                 256,
@@ -510,7 +624,7 @@ class Wave32:
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
             self.hip.hipModuleLaunchKernel(
-                self.write_streams_fn, (m * d + 255) // 256, 1, 1, 256, 1, 1, 0,
+                self.write_streams_fn, ((m * d + 3) // 4 + 255) // 256, 1, 1, 256, 1, 1, 0,
                 P(torch.cuda.current_stream().cuda_stream), ptrs, None,
             ),
             "write_streams_bf16",
@@ -537,6 +651,7 @@ class Wave32:
         state_buf = torch.empty(
             (length + 3 if keep_joined else 3, dim), device=qkv_all.device, dtype=torch.bfloat16
         )
+        t_tile = 8 if length > 4 else 1
         params = [
             P(prior.data_ptr() if prior is not None else 0),
             P(qkv_all.data_ptr()),
@@ -548,12 +663,12 @@ class Wave32:
             P(beta.data_ptr()), P(decay.data_ptr()),
             P(state_buf.data_ptr()),
             I(length), I(qkv_all.stride(0)), I(bd_raw.stride(0)),
-            I(int(clamp_decay)), I(int(keep_joined)),
+            I(int(clamp_decay)), I(int(keep_joined)), I(t_tile),
         ]
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
             self.hip.hipModuleLaunchKernel(
-                self.gdp_prep_fn, heads, length, 1, 256, 1, 1, 0,
+                self.gdp_prep_fn, heads, (length + t_tile - 1) // t_tile, 1, 256, 1, 1, 0,
                 P(torch.cuda.current_stream().cuda_stream), ptrs, None,
             ),
             "gdp_prep",
@@ -631,10 +746,13 @@ class Wave32:
             "expert_g32_w2",
         )
 
-    def moe_reduce_norm(self, m, probs, norm_weight):
+    def moe_reduce_norm(self, m, probs, norm_weight, pairs=None):
+        src = self._dec_pairs if pairs is None else pairs
+        if not probs.is_contiguous():
+            probs = probs.contiguous()
         out = torch.empty((m, self._latent), device=probs.device, dtype=torch.bfloat16)
         p3 = [
-            P(self._dec_pairs.data_ptr()), P(probs.data_ptr()), P(norm_weight.data_ptr()),
+            P(src.data_ptr()), P(probs.data_ptr()), P(norm_weight.data_ptr()),
             P(out.data_ptr()), I(self._latent),
         ]
         pt3 = (P * 5)(*(c.addressof(p) for p in p3))
@@ -669,7 +787,7 @@ class Wave32:
         ptrs = (P * len(params))(*(c.addressof(p) for p in params))
         check(
             self.hip.hipModuleLaunchKernel(
-                self.dense_act_fn, (total + 255) // 256, 1, 1, 256, 1, 1, 0,
+                self.dense_act_fn, ((total + 7) // 8 + 255) // 256, 1, 1, 256, 1, 1, 0,
                 P(torch.cuda.current_stream().cuda_stream), ptrs, None,
             ),
             "dense_act",

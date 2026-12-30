@@ -1,5 +1,6 @@
 """Route an entire prompt tile, group by expert, and stream misses without polluting decode LRU."""
 
+import array
 from collections import defaultdict
 from concurrent.futures import wait
 from time import perf_counter
@@ -22,7 +23,53 @@ def route_layout(group, pairs, resident, pack_size):
     return positions, rows
 
 
-def apply_group(kernel, bank, group, pairs, resident, latent, result, preferred=None):
+def _flat_route_meta(group, pairs, resident, pack_size):
+    """Build contiguous int32 positions followed by flattened [row, start, count] spans."""
+    positions = array.array("i")
+    spans = array.array("i")
+    for index, expert in enumerate(group):
+        start = len(positions)
+        positions.extend(pairs[expert])
+        end = len(positions)
+        row = index if resident is None else resident[expert]
+        for j in range(start, end, pack_size):
+            rem = end - j
+            spans.append(row)
+            spans.append(j)
+            spans.append(pack_size if rem > pack_size else rem)
+    total = len(positions)
+    positions.extend(spans)
+    return positions, total
+
+
+def _prefill_meta_buffers(kernel, need, device):
+    """Reuse a 4-slot pinned host + device staging ring to avoid per-group hipHostMalloc."""
+    ring = getattr(kernel, "_prefill_meta_ring", None)
+    if ring is None:
+        ring = {
+            "turn": 0,
+            "host": [None] * 4,
+            "np": [None] * 4,
+            "dev": [None] * 4,
+            "events": [None] * 4,
+        }
+        kernel._prefill_meta_ring = ring
+    slot = ring["turn"] & 3
+    ring["turn"] += 1
+    ev = ring["events"][slot]
+    if ev is not None and not ev.query():
+        ev.synchronize()
+    host = ring["host"][slot]
+    if host is None or host.numel() < need:
+        cap = max(need, 8192)
+        host = torch.empty(cap, dtype=torch.int32, pin_memory=True)
+        ring["host"][slot] = host
+        ring["np"][slot] = host.numpy()
+        ring["dev"][slot] = torch.empty(cap, dtype=torch.int32, device=device)
+    return ring, slot, host, ring["np"][slot], ring["dev"][slot]
+
+
+def apply_group(kernel, bank, group, pairs, resident, latent, result, preferred=None, *, exact=False):
     if not group:
         return
     total = sum(len(pairs[i]) for i in group)
@@ -35,14 +82,22 @@ def apply_group(kernel, bank, group, pairs, resident, latent, result, preferred=
         and latent.data_ptr() % 16 == 0
     )
     if fused:
-        pos, spans = route_layout(group, pairs, resident, 8)
-        # Ship both arrays in a single small async transfer.
-        meta = torch.empty(total + 3 * len(spans), dtype=torch.int32, pin_memory=True)
-        cpu = meta.numpy()
-        cpu[:total] = pos
-        cpu[total:].reshape(-1, 3)[:] = spans
-        meta = meta.to(latent.device, non_blocking=True)
-        kernel.prefill_part(bank, meta[total:].view(-1, 3), meta[:total], latent, result)
+        wmma_thresh = 24 if bank.shape[1] == STRIDE else 16
+        use_wmma = (
+            not exact
+            and total >= wmma_thresh * len(group)
+            and bank.shape[1] in getattr(kernel, "prefill_wmma_fns", {})
+        )
+        pack = 48 if use_wmma else 8
+        packed, total = _flat_route_meta(group, pairs, resident, pack)
+        need = len(packed)
+        ring, slot, mhost, mnp, mdev = _prefill_meta_buffers(kernel, need, latent.device)
+        mnp[:need] = packed
+        mdev[:need].copy_(mhost[:need], non_blocking=True)
+        kernel.prefill_part(
+            bank, mdev[total:need].view(-1, 3), mdev[:total], latent, result, wmma=use_wmma
+        )
+        ring["events"][slot] = torch.cuda.current_stream().record_event()
         return
 
     preferred = preferred or (4 if FLASH else 16)

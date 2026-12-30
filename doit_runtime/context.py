@@ -19,12 +19,12 @@ def _winners(scores):
     return values[:, :TOP], indices[:, :TOP]
 
 
-def _query_chunk(n, heads, indexed):
-    # Bound the temporary FP32 indexer matrix. Gathered attention also needs a
+def _query_chunk(n, heads, indexed, elem_bytes=4):
+    # Bound the temporary indexer matrix. Gathered attention also needs a
     # 2048-row KV buffer per query, so retain the smaller window on that path.
     if not indexed:
         return 24
-    return max(1, min(256, (16 << 20) // (4 * heads * min(n, PAGE))))
+    return max(1, min(256, (16 << 20) // (elem_bytes * heads * min(n, PAGE))))
 
 
 class History:
@@ -85,25 +85,28 @@ class History:
         k, v = kv[:self.n].clone().chunk(2, dim=1)
         return k, v, index[:self.n].clone()
 
-    def select(self, query, weight):
+    def select(self, query, weight, reducer=None):
         # Never construct an attention matrix proportional to context squared.
         # Keep only page winners, then merge into a global top-k for each query.
         best, indices = None, None
-        ends = torch.arange(self.n - len(query) + 1, self.n + 1, device=query.device)
+        first_end = self.n - len(query) + 1
+        use_fused = reducer is not None and query.is_cuda and query.dtype == torch.bfloat16
+        ends = torch.arange(first_end, self.n + 1, device=query.device)
         for page, (_, idx) in enumerate(self.pages):
             base = page * PAGE
             length = min(self.n - base, PAGE)
             if length <= 0:
                 break
-            raw = (
-                (query.flatten(0, 1) @ idx[:length].T).float().view(len(query), query.shape[1], length)
-            )
-            score = raw.relu_().mul_(weight[:, :, None]).sum(1)
-            # Earlier pages are fully visible. Only the final query suffix needs masking.
-            skip = max(0, self.n - len(query) + 1 - base)
-            if skip < length:
-                cols = torch.arange(base + skip, base + length, device=query.device)
-                score[:, skip:].masked_fill_(cols[None, :] >= ends[:, None], -torch.inf)
+            raw = (query.flatten(0, 1) @ idx[:length].T).view(len(query), query.shape[1], length)
+            if use_fused and raw.dtype == torch.bfloat16:
+                score = reducer(raw, weight, base, first_end)
+            else:
+                score = raw.float().relu_().mul_(weight[:, :, None]).sum(1)
+                # Earlier pages are fully visible. Only the final query suffix needs masking.
+                skip = max(0, first_end - base)
+                if skip < length:
+                    cols = torch.arange(base + skip, base + length, device=query.device)
+                    score[:, skip:].masked_fill_(cols[None, :] >= ends[:, None], -torch.inf)
             vals, ids = _winners(score)
             ids += base
             if best is None:
@@ -238,12 +241,16 @@ def attend(x, q, k, v, w, prev):
         x = x[-len(q):]
     query = proj(ln(x, "q_input_norm"), "wq_b").view(len(x), -1, 128)
     weights = proj(x, "weights_proj").float() / math.sqrt(128 * query.shape[1])
+    reducer = w.get("_indexer_reduce")
     answers = []
-    chunk = _query_chunk(history.n, query.shape[1], flash is not None and history.n <= PAGE)
+    chunk = _query_chunk(
+        history.n, query.shape[1], flash is not None and history.n <= PAGE,
+        elem_bytes=2 if reducer is not None and query.dtype == torch.bfloat16 else 4,
+    )
     for start in range(0, len(x), chunk):
         sl = slice(start, start + chunk)
         partial = History(history.n - len(x) + min(len(x), start + chunk), history.pages, bits)
-        ids, valid = partial.select(query[sl], weights[sl])
+        ids, valid = partial.select(query[sl], weights[sl], reducer=reducer)
         if flash is not None and partial.n <= PAGE:
             keys, values = partial.pages[0][0].split(width(bits), -1)
             answers.append(flash(q[sl], keys, values, bits, ids.masked_fill(~valid, -1)))

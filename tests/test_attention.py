@@ -116,7 +116,7 @@ def validate_device(kernel):
                     a, b = hist.gather(chosen.to(device))
                     assert torch.equal(a, k[chosen].to(device))
                     assert torch.equal(b, v[chosen].to(device))
-        for n, m in ((1, 1), (4, 31), (4, 32), (4, 33), (32, 129), (9, 2048)):
+        for n, m in ((1, 1), (1, 129), (4, 31), (4, 32), (4, 33), (4, 2048), (32, 129), (9, 2048)):
             q = torch.randn((n, 16, 256), device="cuda")
             x = torch.randn(m, 768, dtype=torch.bfloat16, device="cuda")
             k0, v0 = x[:, 256:512], x[:, 512:]
@@ -143,6 +143,24 @@ def validate_device(kernel):
                 out = kernel.flash(q, a, b, bits, idx, gathered=gathered)
                 torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
                 peak = max(peak, (out - ref).abs().max().item())
+            # Long indexed/gathered batches exercise the split-K WMMA path in both modes.
+            if n <= 16 and m >= 128:
+                columns = m if m >= 2048 else 129
+                long_ids = torch.randint(m, (n, columns), device="cuda")
+                long_valid = torch.ones_like(long_ids, dtype=torch.bool)
+                long_valid[:, :17] = False
+                long_idx = long_ids.masked_fill(~long_valid, -1)
+                scores = (q @ keys[long_ids].transpose(1, 2) / 16).masked_fill(
+                    ~long_valid[:, None], -torch.inf
+                )
+                ref = (scores.softmax(-1) @ values[long_ids]).flatten(1)
+                joined = torch.cat((k, v), 1)
+                for gathered in (False, True):
+                    source = joined[long_ids].flatten(0, 1) if gathered else joined
+                    a, b = source.chunk(2, dim=1)
+                    out = kernel.flash(q, a, b, bits, long_idx, gathered=gathered)
+                    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                    peak = max(peak, (out - ref).abs().max().item())
         results[bits] = peak
     return results
 

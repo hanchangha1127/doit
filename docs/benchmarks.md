@@ -2,6 +2,44 @@
 
 These numbers describe this machine and workload. They do not predict another system's sustained throughput. The engine ran on Windows, Radeon 8060S (gfx1151), Ryzen AI MAX+ 395 and 64 GiB of shared memory. The initial model files were on a USB-connected FireCuda 520 SSD. A later run used an extra copy of the experts on an internal NVMe.
 
+## WMMA prefill and vectorized kernels
+
+The [alternating comparison](../reports/pp-wmma-comparison.json) ran fresh processes against revision `0327379` on the same Windows machine. Every case used BF16 KV, MTP3, Thinking Off, greedy sampling and a 4,096-token tile cap. Nano Q1 stayed fully resident on the GPU. Nano Q3 used 13,137 GPU slots and about 1,420 host RAM slots. Nano Native used a fixed 240 GPU slots per bank with its expert copy on an internal NVMe. Q1 and Native report the mean of two alternating runs per revision. Q3 is one alternating run.
+
+| Profile and case | `0327379` | Updated | Change |
+| --- | ---: | ---: | ---: |
+| Nano Q1, new 4,044-token document PP | 328.38 tok/s | **727.59 tok/s** | **2.22×** |
+| Nano Q1, first token | 12.329 s | **5.567 s** | −54.8% |
+| Nano Q1, 96-token explanation TG | 24.91 tok/s | **26.52 tok/s** | +6.5% |
+| Nano Q3, new document PP | 329.13 tok/s | **681.43 tok/s** | **2.07×** |
+| Nano Q3, first token | 12.300 s | **5.943 s** | −51.7% |
+| Nano Native, new document PP | 315.90 tok/s | **457.47 tok/s** | +44.8% |
+| Nano Native, first token | 12.815 s | **8.855 s** | −30.9% |
+| Nano Native, first-token host wait | about 4.33 s | about 4.33 s | unchanged |
+
+The Native first-token improvement came from shorter GPU work. With about the same 4.33 s NVMe wait, the remaining compute interval fell from about 8.49 s to 4.51 s, or 1.88× faster. Q1 reused all 4,044 document tokens in 0.023 s and answered a changed question in 0.217 s. Q3 took 0.022 s and 0.242 s for those cases. Q1 response hashes matched on all six cases. Native and Q3 matched on the document, branch and repeat cases. Their 96-token explanation changed one late word because vectorized RMSNorm sums values in a different order, a one-ULP difference that passed the generation check.
+
+An [independent review rerun](../reports/pp-wmma-nano-q1.json) of the updated engine reached 582.05 PP tok/s and 6.969 s TTFT on the same 4,044-token document for Q1. A [Q3 rerun](../reports/pp-wmma-nano-q3.json) reached 626.26 PP tok/s and 6.473 s. A [fixed-240-slot Native rerun](../reports/pp-wmma-nano-native.json) reached 286.79 PP tok/s and 14.123 s, including 6.344 s of host wait. All 18 cases passed. The review runs happened after several Flash SSD runs and show that absolute speed remains sensitive to GPU clocks, OS cache state and storage state. The alternating table above is the controlled comparison.
+
+### What changed in the kernels
+
+- The RDNA 3 prompt kernel uses 16×16×16 WMMA tiles for dense expert spans. One wave computes 16 routes by 16 output rows and packs up to 48 routes per span. Each 32-weight group is decoded into two BF16 halves and scaled in FP32. The intermediate FFN activation is BF16, matching dense BF16 inference, and the second projection scatters directly to route positions.
+- Small spans, exact validation and `gfx12` use the scalar prompt path. It caches PQ codebooks in shared memory, shares each group scale across four lanes and keeps FP32 intermediates. The exact path still matches the original packed FP32 path bit for bit.
+- RDNA 3 FlashAttention assigns 16 query heads to each wave, so every K/V tile is read once for those heads. Query, probability and quantized K/V terms use two-term BF16 splits around an FP32 accumulator. Long low-query batches use Split-K FlashDecoding with a separate merge kernel. Short or ineligible batches keep the existing 32-key scalar attention kernel.
+- The BF16 indexer reduction now computes ReLU-weighted sums and causal masking in one kernel. The GDP batch kernel handles four value channels per wave and stages the recurrent state through shared memory. Four-tap GDP preprocessing processes eight tokens per tile for prompt work. RMSNorm, stream normalization, residual writes, dense activation and routed-expert reduction use 16-byte vector loads where alignment permits.
+- Routed-expert reduction now accepts the grouped FP32 pair buffer directly. This removes the per-layer FP32 product allocation and separate normalization launch during prompt processing.
+
+### Verification
+
+- `python -m unittest discover -s tests` passed **110/110** tests. The added unit checks cover flat route metadata packing and the BF16 query scratch budget.
+- `validate_prefill_gpu.py --variant nano` and `--variant flash` passed Native, Q3, Q2 and Q1 on both model families. The exact scalar path matched `atol=0, rtol=0`. The WMMA path stayed below 0.5% relative error and above cosine similarity 0.99995 across single and split transfers.
+- `python -m tests.test_attention` passed BF16, FP8 and FP4 across dense, indexed and gathered attention, including split-K paths and invalid index rows. Its largest absolute error was **8.11×10⁻⁶**. `validate_gpu.py` also compared the fused BF16 indexer reduction with the paged reference and matched top-k order and masking.
+- `validate_decode_gpu.py`, `validate_flash_gpu.py`, the extended attention checks and the fused-indexer check all passed. `validate_gpu.py` also retained its earlier MXFP4 and GDP cursor checks.
+- The [mixed KV gather run](../reports/pp-wmma-kv-gather.json) matched all 45 cases exactly. Median gather speedups were **3.28× for BF16, 3.24× for FP8 and 2.31× for FP4** in this run.
+- [Nano Q3](../reports/pp-wmma-nano-q3-smoke.json), [Q2](../reports/pp-wmma-nano-q2-smoke.json) and [Q1](../reports/pp-wmma-nano-q1-smoke.json) passed all 12 short generation checks, including BF16, FP8 and FP4 draft KV storage. [Flash Q3](../reports/pp-wmma-flash-q3-smoke.json), [Q2](../reports/pp-wmma-flash-q2-smoke.json) and [Q1](../reports/pp-wmma-flash-q1-smoke.json) passed all six external-SSD generation checks. Flash kept 512 draft experts resident with 194, 214 and 240 main GPU slots respectively.
+
+The WMMA and Split-K paths were exercised on `gfx11` hardware only. The `gfx12` scalar fallback compiles through the same source guards but was not measured here. Linux hardware and full long-context or vision quality remain unverified.
+
 ## Prefill and prefix reuse
 
 The [Nano Native comparison](../reports/pp-runtime-native.json) measures two fresh processes per revision against `c92d2b7`. Each process ran six synthetic requests in the same order. Both revisions used the same verified NVMe expert copy, 240 GPU slots per bank including MTP, no private host cache, a 4,096-token tile cap, BF16 KV, MTP3, greedy sampling and Thinking Off. The OS file cache was left intact. The slot override makes this test repeatable. Normal operation still uses automatic placement.
@@ -167,7 +205,7 @@ The [held-out routing replay](../reports/cache-adaptive.json) used 21,130 synthe
 
 ## KV and unload checks
 
-On Radeon 8060S, the native HIP FlashAttention path was checked against a separate reference at each tested cache precision. The largest observed absolute difference over dense, indexed and gathered tests was 2.15e-6. This compares attention implementations using the same cached values. It does not measure the quality loss of quantizing the original K/V vectors.
+On Radeon 8060S, the native HIP FlashAttention path was checked against a separate reference at each tested cache precision. The largest observed absolute difference over dense, indexed, gathered and split-K tests was 8.11e-6. This compares attention implementations using the same cached values. It does not measure the quality loss of quantizing the original K/V vectors.
 
 An 80-token counting request with FP8 main K/V and BF16 draft K/V used 20 verification passes. The GPU served all 1,540 draft routes without MTP file reads. The associated dashboard screenshot is a short synthetic workload with predictable tokens. In a second unload test, approximately 33.56 GiB of PyTorch GPU allocations belonged to the worker. After unload the worker PID no longer existed, its OS GPU performance-counter records were gone and the HTTP process remained available. After transient host memory pressure, the RAM tier can now grow again as records leave GPU memory.
 

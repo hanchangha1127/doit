@@ -84,3 +84,16 @@ for i in range(64):
         a, b = history.gather(ids)
         assert torch.equal(a, b) and valid.all() and ids[0].max() < history.n - 1
         print(history.n, ids.shape, valid.sum().item())
+
+# The fused BF16 indexer reduction must preserve top-k order and causal masking.
+torch.manual_seed(101)
+for length in (16384 + 17, 2 * 16384 + 17):
+    query = torch.randn((3, 4, 128), device=device, dtype=torch.bfloat16)
+    weight = torch.randn(3, 4, device=device)
+    index = torch.randn(length, 128, device=device, dtype=torch.bfloat16)
+    kv = torch.zeros(length, 256, device=device, dtype=torch.bfloat16)
+    state = History().extend(kv, kv, index)
+    ref_ids, ref_valid = state.select(query, weight)
+    ids, valid = state.select(query, weight, reducer=kernel.indexer_reduce)
+    assert torch.equal(ids, ref_ids) and torch.equal(valid, ref_valid)
+print("Fused BF16 indexer reduction matches paged reference order and masking")

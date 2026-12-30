@@ -9,7 +9,7 @@ import torch
 from doit_runtime import context
 from doit_runtime.cache import ExpertCache
 from doit_runtime.flash_stream import ready_reads
-from doit_runtime.prefill import route_layout
+from doit_runtime.prefill import _flat_route_meta, route_layout
 
 
 class TestPrefillPipeline(unittest.TestCase):
@@ -66,6 +66,17 @@ class TestPrefillPipeline(unittest.TestCase):
                     restored = rows
                 self.assertEqual(dict(zip(pos, restored, strict=True)), expected)
 
+    def test_flat_route_meta_matches_packed_layout(self):
+        groups = [19, 5, 13]
+        pairs = {19: [1, 2, 3], 5: [0, 4, 5, 6, 8, 9, 10, 11, 12], 13: [7]}
+        for resident in (None, {19: 1, 5: 44, 13: 17}):
+            for size in (8, 48):
+                packed, total = _flat_route_meta(groups, pairs, resident, size)
+                positions, spans = route_layout(groups, pairs, resident, size)
+                triples = list(zip(*[iter(packed[total:])] * 3, strict=True))
+                self.assertEqual(list(packed[:total]), positions)
+                self.assertEqual(triples, [tuple(span) for span in spans])
+
     def test_racing_completion_cannot_leave_empty_batch(self):
         class Finishing(Future):
             def done(self):
@@ -105,4 +116,7 @@ class TestPrefillPipeline(unittest.TestCase):
                 rows = context._query_chunk(length, heads, True)
                 self.assertLessEqual(rows * heads * length * 4, 16 << 20)
                 self.assertGreater(rows, 0)
+                rows_bf16 = context._query_chunk(length, heads, True, elem_bytes=2)
+                self.assertLessEqual(rows_bf16 * heads * length * 2, 16 << 20)
+                self.assertGreaterEqual(rows_bf16, rows)
                 self.assertEqual(context._query_chunk(length, heads, False), 24)

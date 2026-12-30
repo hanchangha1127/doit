@@ -371,6 +371,7 @@ class Decoder:
             w["_kv_bits"] = mtp_bits if w is self.mtp else bits
             w["_kv_pack"] = self.kernel.pack_kv if flash else None
             w["_flash"] = self.kernel.flash if flash else None
+            w["_indexer_reduce"] = getattr(self.kernel, "indexer_reduce", None) if flash else None
         self.attention_config = config
         self.stats.update(
             attention_backend="HIP FlashAttention" if flash else "PyTorch reference",
@@ -464,8 +465,18 @@ class Decoder:
                     pairs = self.kernel(bank, slots, latent)
                 if getattr(self, "calibration", None) is not None and not mtp:
                     self.calibration(layer, latent, ids, probs, self.kernel.last_hidden)
-            out = (pairs * probs).sum(1)
-            out = norm(out, w["routed_expert_norm.weight"], kernel=self.kernel)
+            if (
+                self.kernel is not None
+                and pairs.is_cuda
+                and pairs.is_contiguous()
+                and pairs.dtype == torch.float32
+            ):
+                out = self.kernel.moe_reduce_norm(
+                    len(latent), probs.squeeze(-1), w["routed_expert_norm.weight"], pairs=pairs
+                )
+            else:
+                out = (pairs * probs).sum(1)
+                out = norm(out, w["routed_expert_norm.weight"], kernel=self.kernel)
             res = project(out, w, "routed_expert_up_proj")
             return res if as_bf16 else res.float()
 

@@ -1,6 +1,7 @@
 // Native, tiled FlashAttention for NoPE MQA. All query heads share the K/V
-// rows. Each workgroup reduces a sequence of 32-key tiles with online softmax.
-// No attention matrix or expanded KV cache is written to global memory.
+// rows. On RDNA3 (DT_GFX == 11), 16 query heads share every K/V tile via
+// 2-term BF16-split WMMA (<1e-5 error) with Split-K FlashDecoding for low-query
+// batches. Other targets fall back to the scalar FP32 32-key tiled path.
 __device__ __forceinline__ float as_bf(const unsigned char *p,int i){
     return __uint_as_float((unsigned)((const unsigned short*)p)[i] << 16);
 }
@@ -118,11 +119,320 @@ __device__ __forceinline__ void attention_body(
     output[blockIdx.x*256+chan]=denom>0.f ? acc/denom : 0.f;
 }
 
+#if DT_GFX == 11 && (DT_MQA_HEADS % 16 == 0)
+// 2-term BF16-split WMMA FlashAttention (16 heads/block, 8 waves/block = 256 threads).
+// When SPLIT_K == false: Grid (nq * BPQ, 1, 1), writes normalized output directly.
+// When SPLIT_K == true : Grid (nq * BPQ, nsplits, 1), writes partial acc + (peak, denom) for merge.
+template<int B, bool SPLIT_K>
+__device__ __forceinline__ void flash_wmma_body(
+    const float* __restrict__ query, const unsigned char* __restrict__ keys,
+    const unsigned char* __restrict__ values, const int* __restrict__ ids,
+    float* __restrict__ output, float* __restrict__ part_meta,
+    int queries, int columns, int step, int mode, int nsplits) {
+  constexpr int WAVES = 8;
+  constexpr int D_TILES = 2;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int rc = lane & 15;
+  const int half_w = lane >> 4;
+  constexpr int BPQ = DT_MQA_HEADS / 16;
+  const int t = blockIdx.x / BPQ;
+  const int h_base = (blockIdx.x % BPQ) * 16;
+  const int length = mode ? columns : columns - queries + t + 1;
+  const int sp = SPLIT_K ? blockIdx.y : 0;
+  int start = 0;
+  int end = length;
+  if constexpr (SPLIT_K) {
+    const int chunk = ((length + nsplits - 1) / nsplits + 15) & ~15;
+    start = sp * chunk;
+    end = min(length, start + chunk);
+    if (start >= end) {
+      if (tid < 16) {
+        long long m_off = (((long long)t * DT_MQA_HEADS + h_base + tid) * nsplits + sp) * 2;
+        part_meta[m_off + 0] = -__builtin_inff();
+        part_meta[m_off + 1] = 0.f;
+      }
+      return;
+    }
+  }
+  const int d_start = wave * D_TILES * 16;
+
+  __shared__ short s_qh[16][256];
+  __shared__ short s_ql[16][256];
+  __shared__ int s_has_qlo;
+  if (tid == 0) s_has_qlo = 0;
+  __syncthreads();
+  int my_qlo = 0;
+  for (int i = tid; i < 16 * 256; i += WAVES * 32) {
+    int h = i >> 8;
+    int d = i & 255;
+    float qv = query[((long long)t * DT_MQA_HEADS + h_base + h) * 256 + d];
+    unsigned short qh = float_to_bf16(qv);
+    unsigned short ql = float_to_bf16(qv - bf16_to_float(qh));
+    s_qh[h][d] = (short)qh;
+    s_ql[h][d] = (short)ql;
+    if (ql != 0) my_qlo = 1;
+  }
+  if (__any(my_qlo) && lane == 0) atomicOr(&s_has_qlo, 1);
+
+  __shared__ short s_kv[16][256];
+  __shared__ short s_kv_lo[B == 16 ? 1 : 16][B == 16 ? 1 : 256];
+  __shared__ int s_rows[16];
+  __shared__ float s_part[WAVES][16][16];
+  __shared__ short s_ph[16][16];
+  __shared__ short s_pl[16][16];
+  __shared__ float s_old[16];
+  __shared__ float s_denom[16];
+  __shared__ float s_peak[16];
+
+  if (tid < 16) {
+    s_denom[tid] = 0.f;
+    s_peak[tid] = -__builtin_inff();
+  }
+  fp32x8 acc[D_TILES];
+  #pragma unroll
+  for (int dt = 0; dt < D_TILES; ++dt) acc[dt] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+  __syncthreads();
+  const bool has_qlo = (s_has_qlo != 0);
+
+  auto load_u4_16 = [](const short* ptr) -> bf16x16 {
+    const uint4* p = (const uint4*)ptr;
+    uint4 u0 = p[0], u1 = p[1];
+    bf16x16 r;
+    r[0]=(short)(u0.x&0xffffu); r[1]=(short)(u0.x>>16); r[2]=(short)(u0.y&0xffffu); r[3]=(short)(u0.y>>16);
+    r[4]=(short)(u0.z&0xffffu); r[5]=(short)(u0.z>>16); r[6]=(short)(u0.w&0xffffu); r[7]=(short)(u0.w>>16);
+    r[8]=(short)(u1.x&0xffffu); r[9]=(short)(u1.x>>16); r[10]=(short)(u1.y&0xffffu); r[11]=(short)(u1.y>>16);
+    r[12]=(short)(u1.z&0xffffu); r[13]=(short)(u1.z>>16); r[14]=(short)(u1.w&0xffffu); r[15]=(short)(u1.w>>16);
+    return r;
+  };
+
+  for (int base = start; base < end; base += 16) {
+    if (tid < 16) {
+      int col = base + tid;
+      int row = col < end ? (mode ? ids[(long long)t * columns + col] : col) : -1;
+      if (mode == 2 && row >= 0) row = t * columns + col;
+      s_rows[tid] = row;
+    }
+    __syncthreads();
+
+    if constexpr (B == 16) {
+      for (int idx = tid; idx < 16 * 32; idx += WAVES * 32) {
+        int j = idx >> 5;
+        int u = idx & 31;
+        int row = s_rows[j];
+        ((uint4*)s_kv[j])[u] = (row >= 0) ? ((const uint4*)(keys + (long long)row * step))[u] : make_uint4(0,0,0,0);
+      }
+    } else {
+      for (int idx = tid; idx < 16 * 256; idx += WAVES * 32) {
+        int j = idx >> 8;
+        int d = idx & 255;
+        int row = s_rows[j];
+        if (row >= 0) {
+          float kv = kv_value<B>(keys + (long long)row * step, d);
+          unsigned short kh = float_to_bf16(kv);
+          s_kv[j][d] = (short)kh;
+          s_kv_lo[j][d] = (short)float_to_bf16(kv - bf16_to_float(kh));
+        } else {
+          s_kv[j][d] = 0;
+          s_kv_lo[j][d] = 0;
+        }
+      }
+    }
+    __syncthreads();
+
+    fp32x8 sc = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    #pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+      int d0 = d_start + dt * 16;
+      bf16x16 aqh = load_u4_16(&s_qh[rc][d0]);
+      bf16x16 bkh = load_u4_16(&s_kv[rc][d0]);
+      sc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aqh, bkh, sc);
+      bf16x16 aql;
+      if (has_qlo) {
+        aql = load_u4_16(&s_ql[rc][d0]);
+        sc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aql, bkh, sc);
+      }
+      if constexpr (B != 16) {
+        bf16x16 bkl = load_u4_16(&s_kv_lo[rc][d0]);
+        sc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aqh, bkl, sc);
+        if (has_qlo) sc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aql, bkl, sc);
+      }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s_part[wave][i * 2 + half_w][rc] = sc[i];
+    __syncthreads();
+
+    int h = wave * 2 + half_w;
+    int key_j = rc;
+    float logit = -__builtin_inff();
+    if (s_rows[key_j] >= 0) {
+      float sum_s = 0.f;
+      #pragma unroll
+      for (int w = 0; w < WAVES; ++w) sum_s += s_part[w][h][key_j];
+      logit = sum_s * (1.f / 16.f);
+    }
+    float prev_peak = s_peak[h];
+    float new_peak = fmaxf(logit, prev_peak);
+    #pragma unroll
+    for (int sh = 8; sh > 0; sh >>= 1) new_peak = fmaxf(new_peak, __shfl_xor(new_peak, sh, 16));
+    if (new_peak != -__builtin_inff()) {
+      float old = expf(prev_peak - new_peak);
+      float p = (s_rows[key_j] >= 0) ? expf(logit - new_peak) : 0.f;
+      float sum_p = p;
+      #pragma unroll
+      for (int sh = 8; sh > 0; sh >>= 1) sum_p += __shfl_xor(sum_p, sh, 16);
+      unsigned short ph = float_to_bf16(p);
+      s_ph[h][key_j] = (short)ph;
+      s_pl[h][key_j] = (short)float_to_bf16(p - bf16_to_float(ph));
+      if (rc == 0) {
+        s_old[h] = old;
+        s_denom[h] = s_denom[h] * old + sum_p;
+        s_peak[h] = new_peak;
+      }
+    } else {
+      s_ph[h][key_j] = 0;
+      s_pl[h][key_j] = 0;
+      if (rc == 0) s_old[h] = 1.f;
+    }
+    __syncthreads();
+
+    if constexpr (B == 16) {
+      for (int idx = tid; idx < 16 * 32; idx += WAVES * 32) {
+        int j = idx >> 5;
+        int u = idx & 31;
+        int row = s_rows[j];
+        ((uint4*)s_kv[j])[u] = (row >= 0) ? ((const uint4*)(values + (long long)row * step))[u] : make_uint4(0,0,0,0);
+      }
+    } else {
+      for (int idx = tid; idx < 16 * 256; idx += WAVES * 32) {
+        int j = idx >> 8;
+        int d = idx & 255;
+        int row = s_rows[j];
+        if (row >= 0) {
+          float vv = kv_value<B>(values + (long long)row * step, d);
+          unsigned short vh = float_to_bf16(vv);
+          s_kv[j][d] = (short)vh;
+          s_kv_lo[j][d] = (short)float_to_bf16(vv - bf16_to_float(vh));
+        } else {
+          s_kv[j][d] = 0;
+          s_kv_lo[j][d] = 0;
+        }
+      }
+    }
+    __syncthreads();
+
+    bf16x16 aph = load_u4_16(&s_ph[rc][0]);
+    bf16x16 apl = load_u4_16(&s_pl[rc][0]);
+    float old_h[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) old_h[i] = s_old[i * 2 + half_w];
+
+    #pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+      int col = d_start + dt * 16 + rc;
+      bf16x16 bvh;
+      #pragma unroll
+      for (int j = 0; j < 16; ++j) bvh[j] = s_kv[j][col];
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) acc[dt][i] *= old_h[i];
+      acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aph, bvh, acc[dt]);
+      acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bvh, acc[dt]);
+      if constexpr (B != 16) {
+        bf16x16 bvl;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) bvl[j] = s_kv_lo[j][col];
+        acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(aph, bvl, acc[dt]);
+        acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(apl, bvl, acc[dt]);
+      }
+    }
+    __syncthreads();
+  }
+
+  if constexpr (SPLIT_K) {
+    if (tid < 16) {
+      long long m_off = (((long long)t * DT_MQA_HEADS + h_base + tid) * nsplits + sp) * 2;
+      part_meta[m_off + 0] = s_peak[tid];
+      part_meta[m_off + 1] = s_denom[tid];
+    }
+    #pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+      int col = d_start + dt * 16 + rc;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        int h = h_base + i * 2 + half_w;
+        long long a_off = (((long long)t * DT_MQA_HEADS + h) * nsplits + sp) * 256 + col;
+        output[a_off] = acc[dt][i];
+      }
+    }
+  } else {
+    float inv_d[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float d = s_denom[i * 2 + half_w];
+      inv_d[i] = d > 0.f ? (1.f / d) : 0.f;
+    }
+    #pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+      int col = d_start + dt * 16 + rc;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        int h = h_base + i * 2 + half_w;
+        output[((long long)t * DT_MQA_HEADS + h) * 256 + col] = acc[dt][i] * inv_d[i];
+      }
+    }
+  }
+}
+
+extern "C" __global__ void flash_splitk_merge(
+    const float* __restrict__ part_acc, const float* __restrict__ part_meta,
+    float* __restrict__ output, int nsplits) {
+  const int qh = blockIdx.x;
+  const int d = threadIdx.x;
+  float global_peak = -__builtin_inff();
+  const float* mp = part_meta + (long long)qh * nsplits * 2;
+  for (int s = 0; s < nsplits; ++s) {
+    global_peak = fmaxf(global_peak, mp[s * 2 + 0]);
+  }
+  if (global_peak == -__builtin_inff()) {
+    output[(long long)qh * 256 + d] = 0.f;
+    return;
+  }
+  float acc = 0.f;
+  float denom = 0.f;
+  const float* ap = part_acc + (long long)qh * nsplits * 256;
+  for (int s = 0; s < nsplits; ++s) {
+    float p = mp[s * 2 + 0];
+    float dn = mp[s * 2 + 1];
+    if (dn > 0.f) {
+      float w = expf(p - global_peak);
+      denom += dn * w;
+      acc = __builtin_fmaf(ap[(long long)s * 256 + d], w, acc);
+    }
+  }
+  output[(long long)qh * 256 + d] = denom > 0.f ? acc / denom : 0.f;
+}
+
+#define MAKE_ATTN(B) \
+extern "C" __global__ void flash_##B(const float* q,const unsigned char* k,const unsigned char* v, \
+ const int* ids,float* y,int nq,int nk,int step,int mode){ \
+ attention_body<B>(q,k,v,ids,y,nq,nk,step,mode); \
+} \
+extern "C" __global__ void flash_wmma_##B(const float* q,const unsigned char* k,const unsigned char* v, \
+ const int* ids,float* y,int nq,int nk,int step,int mode){ \
+ flash_wmma_body<B, false>(q,k,v,ids,y,nullptr,nq,nk,step,mode,1); \
+} \
+extern "C" __global__ void flash_splitk_##B(const float* q,const unsigned char* k,const unsigned char* v, \
+ const int* ids,float* pa,float* pm,int nq,int nk,int step,int mode,int nsplits){ \
+ flash_wmma_body<B, true>(q,k,v,ids,pa,pm,nq,nk,step,mode,nsplits); \
+}
+#else
 #define MAKE_ATTN(B) \
 extern "C" __global__ void flash_##B(const float* q,const unsigned char* k,const unsigned char* v, \
  const int* ids,float* y,int nq,int nk,int step,int mode){ \
  attention_body<B>(q,k,v,ids,y,nq,nk,step,mode); \
 }
+#endif
 MAKE_ATTN(16)
 MAKE_ATTN(8)
 MAKE_ATTN(4)
