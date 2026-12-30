@@ -13,6 +13,7 @@ INCLUDE = (
     "README.md",
     "agent.md",
     "requirements.txt",
+    "doit.cmd",
     "run.ps1",
     "run.sh",
     "*.py",
@@ -55,6 +56,8 @@ INCLUDE = (
 
 def source_bytes(path):
     data = path.read_bytes()
+    if path.suffix == ".cmd":
+        return data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     if path.parent == ROOT / "reports" and path.suffix == ".json":
         # Historical benchmark files recorded the operator's local paths.
         # Omit those fields only in the exported copy.

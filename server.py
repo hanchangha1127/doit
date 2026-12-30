@@ -3,16 +3,19 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
 import time
 import traceback
 import uuid
+import webbrowser
 
 from aiohttp import web
 import psutil
 
 from doit_runtime.worker import DeviceProcess
+from doit_runtime.metrics import average_tg
 from doit_runtime.catalog import discover, PROFILES
 from doit_runtime.settings import CONTEXTS, KV_BITS, DEFAULTS, STATS
 
@@ -66,17 +69,18 @@ class Service:
         self, folder, slots, port, policy, tile=4096, expert_dir=None, flash_dir=None, initial=None
     ):
         self.tile = tile
-        self.catalog = discover(folder, expert_dir, flash_dir)
+        self.catalog = discover(folder, expert_dir, flash_dir, allow_empty=True)
         if initial and initial not in self.catalog:
             raise ValueError(f"No installed DT set for {initial}")
         selected = initial or next(
-            (k for k, i in self.catalog.items() if i.folder == folder), next(iter(self.catalog))
+            (k for k, i in self.catalog.items() if i.folder == folder), next(iter(self.catalog), None)
         )
-        self.installation = self.catalog[selected]
+        # The selected installation is only a suggestion until POST /api/load.
+        self.installation = self.catalog.get(selected)
         self.slots, self.port, self.policy = slots, port, policy
         self.settings = dict(DEFAULTS)
-        self.stats = dict.fromkeys(STATS, 0)
-        self.stats.update(phase="loading", load_pct=0, error=None, gpu="", policy=policy)
+        self.stats = {}
+        self.reset_stats()
         self.engine = None
         self.busy = False
         self.stop = None
@@ -114,10 +118,14 @@ class Service:
         self.engine = None
         self.stop = None
         # Report an empty device only after the OS has reaped this exact process.
+        self.reset_stats()
+
+    def reset_stats(self):
         self.stats.clear()
         self.stats.update(dict.fromkeys(STATS, 0))
         self.stats.update(
             phase="unloaded",
+            error=None,
             load_pct=0,
             worker_pid=None,
             mtp_loaded=False,
@@ -160,11 +168,6 @@ class Service:
         finally:
             self.busy = False
 
-    async def startup(self, app):
-        await self.boot()
-        if self.engine is None:
-            raise RuntimeError(self.stats["error"])
-
     async def cleanup(self, app):
         if self.stop is not None:
             self.stop.set()
@@ -176,28 +179,31 @@ class Service:
     async def status(self, request):
         vm = psutil.virtual_memory()
         data = dict(self.stats)
+        data["tg_avg"] = average_tg(data["generated"], data["elapsed"], data["ttft"])
         data.update(
             mtp_depth=self.settings["mtp_depth"] if self.settings["mtp"] else 0,
             ready=self.loaded(),
             busy=self.busy,
             settings=self.settings,
-            model=self.installation.id,
-            model_label=self.installation.label,
-            model_size=self.installation.size,
+            service="doit",
+            model=self.installation.id if self.installation else None,
+            model_label=self.installation.label if self.installation else None,
+            model_size=self.installation.size if self.installation else None,
             models=[m.public() for m in self.catalog.values()],
             context=self.settings["context"],
             cpu=psutil.cpu_percent(),
             ram_total=vm.total,
             ram_available=vm.available,
             uptime=int(time.time()) - self.created,
-            drive=self.installation.folder.drive,
+            drive=self.installation.folder.drive if self.installation else None,
         )
         return web.json_response(data)
 
     async def health(self, request):
         ok = self.loaded() and self.stats["phase"] != "error"
         return web.json_response(
-            {"status": "ok" if ok else self.stats["phase"], "model": self.installation.id},
+            {"status": "ok" if ok else self.stats["phase"],
+             "model": self.installation.id if self.installation else None},
             status=200 if ok else 503,
         )
 
@@ -260,6 +266,8 @@ class Service:
         if self.busy:
             return error("Engine busy", 409)
         if cmd == "load":
+            if not self.catalog:
+                return error("Install a complete DT model and restart doit.", 404)
             body = await request.json()
             if not isinstance(body, dict):
                 return error("Expected a JSON object")
@@ -288,6 +296,8 @@ class Service:
         data = await request.json()
         if not isinstance(data, dict):
             return error("Expected a JSON object")
+        if self.installation is None:
+            return error("No models installed. Install a complete DT model and restart doit.", 503)
         if data.get("model", self.installation.id) != self.installation.id:
             return error(
                 "Select the requested model with /api/load first. Current model: "
@@ -373,7 +383,8 @@ class Service:
                 finish = "stop"
             prompt, generated = self.stats["prompt_tokens"], self.stats["generated"]
             usage = dict(
-                prompt_tokens=prompt, completion_tokens=generated, total_tokens=prompt + generated
+                prompt_tokens=prompt, completion_tokens=generated, total_tokens=prompt + generated,
+                tg_avg=average_tg(generated, self.stats["elapsed"], self.stats["ttft"]),
             )
             if stream:
                 await send(chunk({}, finish))
@@ -442,7 +453,6 @@ def application(service):
             return error(str(exc)[:360], 500)
 
     app = web.Application(middlewares=[local], client_max_size=32 * 1024**2)
-    app.on_startup.append(service.startup)
     app.on_cleanup.append(service.cleanup)
     for path, file in (
         ("/", WEB / "index.html"),
@@ -472,7 +482,41 @@ def application(service):
     return app
 
 
-if __name__ == "__main__":
+def doit_running(port):
+    """Recognize a loopback instance even when /health is 503 (no model)."""
+    conn = HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        conn.request("GET", "/api/status")
+        response = conn.getresponse()
+        if response.status != 200 or response.getheader("Content-Type", "").split(";")[0] != "application/json":
+            return False
+        status = json.loads(response.read(64 * 1024))
+        if not isinstance(status, dict):
+            return False
+        # Older builds expose the same catalog and settings without a service name.
+        return status.get("service") == "doit" or (
+            "service" not in status
+            and isinstance(status.get("model"), str) and status["model"] in PROFILES
+            and isinstance(status.get("models"), list)
+            and isinstance(status.get("settings"), dict)
+            and "mtp_depth" in status["settings"] and "ready" in status
+        )
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        conn.close()
+
+
+def open_ui(url):
+    try:
+        if webbrowser.open(url):
+            return
+    except (OSError, webbrowser.Error):
+        pass
+    print(f"Open {url} in your browser.", flush=True)
+
+
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", type=Path, default=DEFAULT_FOLDER)
     ap.add_argument(
@@ -492,11 +536,20 @@ if __name__ == "__main__":
         choices=(64, 128, 192, 256, 512, 768, 1024, 1536, 2048, 4096),
         default=4096,
     )
-    ap.add_argument("--model", choices=tuple(PROFILES))
+    ap.add_argument("--model", choices=tuple(PROFILES), help="Preselect a model without loading it")
     ap.add_argument("--flash-dir", type=Path)
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--open-browser", action="store_true", help="Open the UI or reuse a running doit server")
+    ap.add_argument("--no-browser", dest="open_browser", action="store_false", help="Run in the terminal only")
     ap.add_argument("--settings-file", type=Path, help="Optional session settings JSON")
     args = ap.parse_args()
+    if not 1 <= args.port <= 65535:
+        ap.error("Choose a port from 1 to 65535")
+    url = f"http://127.0.0.1:{args.port}/"
+    if args.open_browser and doit_running(args.port):
+        print(f"Reusing doit at {url} with its current settings.", flush=True)
+        open_ui(url)
+        return
     local = ROOT / ".runtime" / "local.json"
     if not args.expert_dir and local.is_file() and args.model_dir.resolve() == DEFAULT_FOLDER.resolve():
         value = json.loads(local.read_text(encoding="utf-8-sig")).get("expert_dir")
@@ -516,5 +569,21 @@ if __name__ == "__main__":
         service.settings = options(
             json.loads(args.settings_file.read_text(encoding="utf-8-sig")), service.settings
         )
-    app = application(service)
-    web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)
+
+    def listening(message):
+        # aiohttp calls this only after the socket has been bound successfully.
+        print(message, flush=True)
+        if args.open_browser:
+            asyncio.get_running_loop().run_in_executor(None, open_ui, url)
+
+    try:
+        web.run_app(application(service), host="127.0.0.1", port=args.port, access_log=None, print=listening)
+    except OSError as exc:
+        if args.open_browser and doit_running(args.port):
+            open_ui(url)
+        else:
+            ap.error(f"Could not start doit at {url} ({exc}). Try --port with a free port.")
+
+
+if __name__ == "__main__":
+    main()

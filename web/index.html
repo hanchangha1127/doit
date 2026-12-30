@@ -21,110 +21,185 @@
 <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
 <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
 <symbol id="moon" viewBox="0 0 24 24"><path d="M20.9 13.5A9 9 0 0 1 10.5 3.1a9 9 0 1 0 10.4 10.4Z"/></symbol>
+<symbol id="chat" viewBox="0 0 24 24"><path d="M20 11.5c0 4.6-3.7 8-8.5 8-1.5 0-2.6-.2-3.8-.7L3 20l1.3-4.3a8.2 8.2 0 0 1-1.3-4.2 8.5 8.5 0 0 1 17 0Z"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+<symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+<symbol id="powerIcon" viewBox="0 0 24 24"><path d="M12 2v10M6.5 5a9 9 0 1 0 11 0"/></symbol>
+<symbol id="apiIcon" viewBox="0 0 24 24"><path d="m6 8-4 4 4 4m12-8 4 4-4 4M14 4l-4 16"/></symbol>
+<symbol id="bulb" viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9zm1 4h4"/></symbol>
+<symbol id="cpuIcon" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3m4 4h3m-3 6h3m-7 4v3m-6-3v3M2 9h3m-3 6h3M9 9h6v6H9z"/></symbol>
+<symbol id="memoryIcon" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13c0 4.7 16 4.7 16 0v-13M4 12c0 4.7 16 4.7 16 0"/></symbol>
+<symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></symbol>
 </defs></svg>
 <header>
- <img class="logo" src="/doit.png" alt="doit">
- <nav><a id="chatLink" href="/chat">Chat</a><a id="monitorLink" href="/monitor">Monitor</a></nav>
- <div class="spacer"></div>
- <button id="api" title="Copy local API URL"><span id="apiText"></span><svg><use href="#copy"/></svg></button>
- <button id="theme" aria-label="Switch theme"></button>
- <button disabled id="settings" aria-label="Inference settings" title="Inference settings"><svg><use href="#tune"/></svg></button>
- <button disabled id="fresh" title="New chat" aria-label="New chat"><svg><use href="#new"/></svg><span>New chat</span></button>
+ <div class="brand">
+  <img class="logo" src="/doit.png" alt="doit">
+  <nav aria-label="Pages">
+   <a id="chatLink" aria-label="Chat" href="/chat" title="Chat"><svg><use href="#chat"/></svg><span>Chat</span></a>
+   <a id="monitorLink" aria-label="Monitor" href="/monitor" title="Monitor"><svg><use href="#pulse"/></svg><span>Monitor</span></a>
+  </nav>
+ </div>
+ <button id="modelButton" aria-haspopup="dialog" aria-controls="modelDialog" title="Choose model" disabled>
+  <i class="dot"></i><span id="modelName">Connecting</span><svg class="chevron"><use href="#down"/></svg>
+ </button>
+ <div class="tools">
+  <button id="fresh" title="New chat" aria-label="New chat" hidden><svg><use href="#new"/></svg><span>New chat</span></button>
+  <button id="moreTools" aria-label="More options" aria-expanded="false" aria-controls="toolMenu"><svg><use href="#more"/></svg></button>
+  <div id="toolMenu">
+   <button id="api" aria-label="Copy local API URL"><svg><use href="#apiIcon"/></svg><span>Copy API URL</span></button>
+   <button id="theme" aria-label="Switch theme"></button>
+   <button disabled id="settings" aria-label="Inference settings" title="Inference settings"><svg><use href="#tune"/></svg><span>Settings</span></button>
+  </div>
+ </div>
 </header>
 <main>
-<section id="chatPage" class="chat empty">
+<section id="chatPage" class="chat empty" aria-label="Chat">
  <div id="scroll">
-  <div id="welcome"><img src="/doit.png" alt="doit"></div>
+  <div id="welcome">
+   <svg id="waves" viewBox="0 0 1440 330" preserveAspectRatio="none" aria-hidden="true"></svg>
+   <img src="/doit.png" alt="doit">
+  </div>
   <div id="messages" role="log" aria-live="polite"></div>
  </div>
  <div class="bottom">
-  <div class="composerMeta"><div id="progress" role="status"></div></div>
-  <div id="composer">
-   <div id="attachment" hidden><img id="thumbnail" alt="Attachment"><button id="remove" aria-label="Remove image">×</button></div>
-   <textarea rows="1" id="prompt" aria-label="Message" placeholder="Message…" disabled></textarea>
-   <div class="line">
-    <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>
-    <button disabled id="attach" aria-label="Attach image" title="Enable vision to attach an image"><svg><use href="#photo"/></svg></button>
-    <select id="chatModel" aria-label="Chat model" title="Changing models starts a new chat" disabled hidden><option>Loading…</option></select>
-    <label class="picker"><span>Thinking</span><select disabled id="thinking" aria-label="Thinking"><option value="off">Off</option><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select></label>
-    <div class="spacer"></div>
-    <span id="tokens"></span>
-    <button disabled id="submit" aria-label="Send message"><svg><use href="#send"/></svg></button>
+  <div id="launch">
+   <p id="launchText" role="status">Connecting…</p>
+   <progress id="loadProgress" aria-label="Model loading" max="100" hidden></progress>
+   <button class="primary" id="choose" aria-haspopup="dialog" hidden><svg><use href="#layers"/></svg>Load model</button>
+  </div>
+  <div id="write" hidden>
+   <div id="progress" role="status" hidden></div>
+   <div id="composer">
+    <div id="attachment" hidden><img id="thumbnail" alt="Attachment"><button id="remove" aria-label="Remove image"><svg><use href="#cross"/></svg></button></div>
+    <textarea rows="1" id="prompt" aria-label="Message" placeholder="Message…" disabled></textarea>
+    <div class="line">
+     <input type="file" id="file" accept="image/jpeg,image/png,image/webp" hidden>
+     <button disabled id="attach" aria-label="Attach image" title="Enable vision to attach an image"><svg><use href="#photo"/></svg></button>
+     <label class="picker"><svg><use href="#bulb"/></svg><span>Thinking</span>
+      <select disabled id="thinking" aria-label="Thinking"><option value="off">Off</option><option value="low">Low</option><option value="high" selected>High</option><option value="max">Max</option></select>
+      <svg class="chevron"><use href="#down"/></svg>
+     </label>
+     <button id="contextButton" title="Context window" aria-label="Context window settings"><i></i><span id="tokens"></span></button>
+     <button disabled id="submit" aria-label="Send message"><svg><use href="#send"/></svg></button>
+    </div>
    </div>
   </div>
-  <div class="foot"><span><i id="statusDot"></i><span id="status">Connecting</span></span><span class="mono" id="ppTg"></span></div>
+  <div class="foot">
+   <span id="status" hidden></span>
+   <div id="ppTg" role="group" aria-label="Inference metrics">
+    <span title="Prompt processing">PP <span><b id="chatPP">—</b> <small id="chatPPUnit">tok/s</small></span></span>
+    <span title="Average generation speed after the first token">TG avg <span><b id="chatTG">—</b> <small>tok/s</small></span></span>
+    <span title="GPU utilization">GPU <span><b id="chatGPU">—</b><small>%</small></span></span>
+   </div>
+  </div>
  </div>
 </section>
-<section id="monitorPage" hidden>
+<section id="monitorPage" aria-label="Monitor" hidden>
  <div class="board">
   <div class="between monitorHead">
-   <div><div class="eyebrow" id="monitorModel"></div><h1>Monitor</h1></div>
-   <div class="modelActions">
-    <span id="badge" role="status">Connecting</span>
-    <div id="modelLoads"></div>
-    <button id="power" disabled>Load model</button>
-   </div>
+   <h1>Monitor</h1>
+   <button id="power" disabled><svg><use id="powerSymbol" href="#layers"/></svg><span>Load model</span></button>
   </div>
-  <div class="metrics">
+  <div class="between" id="monitorState"><span id="badge" role="status">Connecting</span><span id="monitorFoot"></span></div>
+  <div class="metrics standby" id="metrics">
    <section><h2>PP <span>Prompt processing</span></h2><div class="value"><strong id="pp">—</strong> <small id="ppUnit">tok/s</small></div>
     <canvas id="ppChart" aria-label="Prompt processing speed"></canvas>
     <div class="between sub"><span>Input processed</span><b id="prefilled">—</b></div></section>
-   <section><h2>TG <span>Token generation</span></h2><div class="value"><strong id="tps">—</strong> <small>tok/s</small></div>
+   <section><h2 title="Average generation speed after the first token">TG <span>Average generation</span></h2><div class="value"><strong id="tps">—</strong> <small>tok/s</small></div>
     <canvas id="chart" aria-label="Token generation speed"></canvas>
     <div class="between sub"><span>Time to first token</span><b id="ttft">—</b></div></section>
    <section><h2>GPU <span>Utilization</span></h2><div class="value"><strong id="busy">—</strong> <small>%</small></div>
     <canvas id="gpuChart" aria-label="GPU activity"></canvas>
     <div class="between sub"><span>PP / TG average</span><b id="phaseAvgs">—</b></div></section>
   </div>
-  <div class="details">
-   <section><h2>Hardware</h2><div id="gpuName" class="sub">Detecting GPU</div>
+  <div class="details" id="details">
+   <section>
+    <h2><svg><use href="#cpuIcon"/></svg>Hardware</h2>
+    <div id="gpuName" class="sub" hidden></div>
+    <div id="device" hidden>
     <div class="between"><span>GPU tensors</span><b id="gpu">—</b></div><div class="meter"><span id="gpuBar"></span></div>
     <div class="between" id="dedicatedRow" hidden><span>Dedicated GPU</span><b id="dedicated">—</b></div>
     <div class="between" id="sharedRow" hidden><span>Shared GPU</span><b id="shared">—</b></div>
     <div class="meter" id="sharedMeter" hidden><span id="sharedBar"></span></div>
+    </div>
     <div class="between"><span>System memory</span><b id="ram">—</b></div><div class="meter"><span id="ramBar"></span></div>
-    <div class="between"><span>CPU usage</span><b id="cpu">—</b></div></section>
-   <section><h2>Expert cache</h2><div class="between"><span>GPU hit rate</span><b id="hit">—</b></div>
+    <div class="between"><span>CPU usage</span><b id="cpu">—</b></div>
+    <div class="meter"><span id="cpuBar"></span></div>
+   </section>
+   <section id="expertPanel" hidden>
+    <h2><svg><use href="#memoryIcon"/></svg>Expert cache</h2>
+    <div class="between"><span>GPU hit rate</span><b id="hit">—</b></div>
     <div class="meter"><span id="hitBar"></span></div>
     <div class="between"><span>GPU / RAM</span><b id="cache">—</b></div>
     <div class="between"><span>MTP on GPU</span><b id="mtpResident">—</b></div>
+    <div class="between" title="Includes reads served by the OS cache"><span id="readLabel">File reads</span><b id="read">—</b></div>
+    <div class="between" id="ppReadsRow" hidden title="Requested expert bytes before the first token. The OS may serve some requests from memory."><span>PP expert reads</span><b id="ppReads">—</b></div>
+    <div class="between" id="ppWaitRow" hidden title="Wall time the CPU spent waiting for expert batches during prompt processing. This can overlap GPU work."><span>PP batch wait</span><b id="ppWait">—</b></div>
+    <details>
+     <summary>Cache details</summary>
     <div class="between"><span>MTP hit rate</span><b id="mtpHits">—</b></div>
     <div class="between"><span>MTP file reads</span><b id="mtpReads">—</b></div>
     <div class="between"><span>Host cache hits</span><b id="ramHits">—</b></div>
-    <div class="between" title="Includes reads served by the OS cache"><span id="readLabel">File reads</span><b id="read">—</b></div>
     <div class="between"><span>Grouped routes saved</span><b id="saved">—</b></div>
-    <div class="between" id="ppReadsRow" hidden title="Requested expert bytes before the first token. The OS may serve some requests from memory."><span>PP expert reads</span><b id="ppReads">—</b></div>
+    </details>
    </section>
-   <section><h2>Session</h2>
+   <section>
+    <h2><svg><use href="#tune"/></svg>Session</h2>
     <div class="between"><span>Context window</span><b id="windowSize">—</b></div>
     <div class="between"><span>Attention</span><b id="attnName">—</b></div>
     <div class="between"><span>Main KV cache</span><b id="kvName">—</b></div>
     <div class="between"><span>MTP KV cache</span><b id="mtpKvName">—</b></div>
+    <details id="generationDetails" hidden>
+     <summary>Generation details</summary>
     <div class="between"><span>Reused prefix</span><b id="prefix">—</b></div>
-    <div class="between" id="ppWaitRow" hidden title="Wall time the CPU spent waiting for expert batches during prompt processing. This can overlap GPU work."><span>PP batch wait</span><b id="ppWait">—</b></div>
     <div class="between"><span id="mtpLabel">MTP3 accepted</span><b id="mtpCount">—</b></div>
     <div class="between" title="Output tokens per main model check, excluding the first token"><span>Tokens per check</span><b id="perCheck">—</b></div>
     <div class="between"><span>Thinking tokens</span><b id="thought">—</b></div>
     <div class="between"><span>Output tokens</span><b id="generated">—</b></div>
+    </details>
    </section>
   </div>
-  <div class="between foot"><span id="monitorFoot"></span></div>
  </div>
 </section>
 </main>
-<dialog id="config">
- <div class="between"><h2>Inference settings</h2><button aria-label="Close" id="closePanel">×</button></div>
- <label class="between">Context window <select id="context"><option value="16384">16K</option><option value="32768">32K</option><option value="65536">64K</option><option value="131072" selected>128K</option><option value="262144">256K</option><option value="524288">512K</option><option value="1048576">1M</option></select></label>
- <label class="between">MTP <input type="checkbox" role="switch" id="mtp" checked></label>
- <label class="between">Draft depth <select id="mtp_depth" aria-label="MTP draft depth"><option value="1">MTP1</option><option value="2">MTP2</option><option value="3" selected>MTP3</option></select></label>
- <label class="between">MTP KV cache <select id="mtp_kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
- <label class="between">FlashAttention <input type="checkbox" role="switch" id="flash_attention" checked></label>
- <label class="between">Main KV cache <select id="kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
- <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
- <hr>
- <label class="between">Temperature <input type="number" min="0" max="2" step="0.01" value="1" id="temperature"></label>
- <label class="between">Top P <input type="number" min="0.001" max="1" step="0.001" value="1" id="top_p"></label>
- <label class="between">Min P <input type="number" min="0" max="1" step="0.001" value="0.005" id="min_p"></label>
- <p class="sub" id="configInfo">Changes apply to local requests.</p>
+<dialog id="modelDialog" aria-labelledby="modelTitle">
+ <div class="between dialogHead">
+  <h2 id="modelTitle">Load model</h2>
+  <button aria-label="Close" data-close><svg><use href="#cross"/></svg></button>
+ </div>
+ <form id="modelForm">
+  <label class="field">Model<select id="family" required></select></label>
+  <label class="field">Weights<select id="weights" required></select></label>
+  <p id="modelHint" class="sub" hidden>Switching models clears this chat.</p>
+  <div class="dialogActions">
+   <button type="button" id="unload" hidden><svg><use href="#powerIcon"/></svg>Unload</button>
+   <button class="primary" id="load" type="submit">Load model</button>
+  </div>
+ </form>
+</dialog>
+<dialog id="config" aria-labelledby="configTitle">
+ <div class="between dialogHead"><h2 id="configTitle">Inference settings</h2><button aria-label="Close" id="closePanel" data-close><svg><use href="#cross"/></svg></button></div>
+ <div class="configBody">
+  <fieldset><legend>Model</legend>
+    <label class="between">Context window <select id="context"><option value="16384">16K</option><option value="32768">32K</option><option value="65536">64K</option><option value="131072" selected>128K</option><option value="262144">256K</option><option value="524288">512K</option><option value="1048576">1M</option></select></label>
+    <label class="between">FlashAttention <input type="checkbox" role="switch" id="flash_attention" checked></label>
+    <label class="between">Main KV cache <select id="kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
+    <label class="between">Vision <input type="checkbox" role="switch" id="vision"></label>
+  </fieldset>
+  <fieldset><legend>Multi-token prediction</legend>
+    <label class="between">MTP <input type="checkbox" role="switch" id="mtp" checked></label>
+    <label class="between">Draft depth <select id="mtp_depth" aria-label="MTP draft depth"><option value="1">MTP1</option><option value="2">MTP2</option><option value="3" selected>MTP3</option></select></label>
+    <label class="between">MTP KV cache <select id="mtp_kv_bits"><option value="16">BF16</option><option value="8">FP8</option><option value="4">FP4</option></select></label>
+  </fieldset>
+  <fieldset><legend>Sampling</legend>
+    <label class="between">Temperature <input type="number" min="0" max="2" step="0.01" value="1" id="temperature"></label>
+    <label class="between">Top P <input type="number" min="0.001" max="1" step="0.001" value="1" id="top_p"></label>
+    <label class="between">Min P <input type="number" min="0" max="1" step="0.001" value="0.005" id="min_p"></label>
+  </fieldset>
+  <p class="sub" id="configInfo" role="status">Changes apply to local requests.</p>
+ </div>
 </dialog>
 <div id="toast" role="status" hidden></div>
+</body>
+</html>

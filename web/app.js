@@ -1,175 +1,338 @@
 "use strict";
-const $ = id=>document.getElementById(id);
-let last, running=false, configuring=false, pendingImage="", turns=[], toastTimer, tracking={ppChart:[],chart:[],gpuChart:[]};
-let model=null, modelRequest=null, menuKey="", pollId=0, polling=false;
-const labels={thinking:"Thinking",idle:"Ready",loading:"Loading",warming:"Preloading",configuring:"Applying settings",encoding:"Encoding",prefill:"Processing prompt",vision:"Encoding image",decode:"Generating",unloaded:"Unloaded",unloading:"Unloading",error:"Error"};
-const keys=["mtp","mtp_depth","vision","temperature","context","thinking","min_p","top_p","kv_bits","mtp_kv_bits","flash_attention"];
-const gb=n=>((n||0)/2**30).toFixed(1);
-function toast(s){
-  $("toast").textContent=s;$("toast").hidden=false;clearTimeout(toastTimer);
-  toastTimer=setTimeout(()=>$("toast").hidden=true,4800);
-}
-function icon(id){return '<svg><use href="#'+id+'"/></svg>'}
-function copy(s){navigator.clipboard.writeText(s).then(()=>toast("Copied to clipboard")).catch(()=>toast(s))}
-$("apiText").textContent=location.host+"/v1";
-$("api").onclick=()=>copy(location.origin+"/v1");
-const shortName=m=>m.id==="doit-flash"?"Flash":/^doit-nano-q[123]$/.test(m.id)?"Nano "+m.id.slice(-2).toUpperCase():"Nano";
-const changing=d=>["loading","warming","unloading","configuring"].includes(d?.phase);
-function locked(){return !last||!!modelRequest||running||configuring||last.busy||changing(last)}
-function title(){
- const page=location.pathname==="/monitor"?"Monitor":"Chat";
- document.title="doit · "+page+(model?" · "+model.label:"");
-}
-function route(){
- const monitor=location.pathname==="/monitor";
- $("monitorPage").hidden=!monitor;$("chatPage").hidden=monitor;
- $("fresh").hidden=monitor;
- $("monitorLink").classList.toggle("active",monitor);$("chatLink").classList.toggle("active",!monitor);
- title();
- if(monitor)charts();
-}
-for(const link of document.querySelectorAll("nav a"))link.onclick=e=>{
- if(e.ctrlKey||e.metaKey)return;
- e.preventDefault();window.history.pushState({},"",link.href);route();
+const $ = id => document.getElementById(id);
+const labels = {
+  thinking: "Thinking", idle: "Ready", loading: "Loading", warming: "Preloading",
+  configuring: "Applying settings", encoding: "Encoding", prefill: "Processing prompt",
+  vision: "Encoding image", decode: "Generating", unloaded: "Unloaded",
+  unloading: "Unloading", error: "Error"
 };
-window.onpopstate=route;
-$("settings").onclick=()=>$("config").showModal();
-$("closePanel").onclick=()=>$("config").close();
-$("config").onclick=e=>{if(e.target===$("config")&&e.offsetX<0)$("config").close()};
-function setTheme(light){
- document.documentElement.dataset.theme=light?"light":"dark";
- $("theme").innerHTML=icon(light?"moon":"sun");
- $("theme").title=light?"Switch to Dark":"Switch to Light";
- $("theme").setAttribute("aria-label",$("theme").title);
- localStorage.setItem("doit.theme",light?"light":"dark");
- charts();
+const keys = ["mtp", "mtp_depth", "vision", "temperature", "context", "thinking",
+  "min_p", "top_p", "kv_bits", "mtp_kv_bits", "flash_attention"];
+const tracking = {ppChart: [], chart: [], gpuChart: []};
+const gb = n => ((n || 0) / 2**30).toFixed(1);
+const changing = d => ["loading", "warming", "unloading", "configuring"].includes(d?.phase);
+const monitor = () => location.pathname === "/monitor";
+let last, running = false, configuring = false, pendingImage = "", turns = [], toastTimer;
+let model = null, modelRequest = false, pollId = 0, polling = false;
+function locked() {
+  return !last || modelRequest || running || configuring || last.busy || changing(last);
 }
-$("theme").onclick=()=>setTheme(document.documentElement.dataset.theme!=="light");
-function canvas(name){
- const c=$(name),w=c.clientWidth,h=c.clientHeight;
- if(!w||!h)return [];
- const ratio=window.devicePixelRatio||1;
- c.width=w*ratio;c.height=h*ratio;
- const ctx=c.getContext("2d");ctx.scale(ratio,ratio);return [ctx,w,h];
+function icon(id) {return '<svg aria-hidden="true"><use href="#' + id + '"/></svg>'}
+function toast(message) {
+  // A native modal sits above the rest of the page, including fixed elements.
+  const el = $("toast");
+  (document.querySelector("dialog[open]") || document.body).append(el);
+  el.textContent = message;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.hidden = true, 3600);
 }
-function charts(){for(const [id,series] of Object.entries(tracking))chart(id,series)}
-function chart(id,history){
- const [ctx,w,h]=canvas(id);if(!ctx)return;
- const light=document.documentElement.dataset.theme==="light";
- const high=id==="gpuChart"?100:Math.max(3,...history)*1.15;
- ctx.strokeStyle=light?"#00000012":"#ffffff0f";
- for(let j=0;j<3;j++){ctx.beginPath();ctx.moveTo(0,j*h/3+2);ctx.lineTo(w,j*h/3+2);ctx.stroke()}
- let data=Array(60-history.length).fill(0).concat(history);
- const points=data.map((n,i)=>[i*w/59,h-2-n/high*(h-4)]);
- const gradient=ctx.createLinearGradient(0,0,0,h);
- gradient.addColorStop(0,"#9affc955");gradient.addColorStop(1,"#9affc900");
- ctx.strokeStyle=light?"#08734f":"#99eec5";ctx.lineWidth=1.65;ctx.beginPath();points.forEach(p=>ctx.lineTo(...p));ctx.stroke();
- ctx.lineTo(w,h);ctx.lineTo(0,h);ctx.closePath();ctx.fillStyle=gradient;ctx.fill();
+async function copy(s) {
+  try {
+    await navigator.clipboard.writeText(s);
+    toast("Copied to clipboard");
+  } catch {
+    toast("Clipboard unavailable. Select and copy the text manually.");
+  }
 }
-window.onresize=charts;setTheme(localStorage.getItem("doit.theme")==="light");route();
-function syncModel(d){
- const fallback={id:d.model,label:shortName({id:d.model})};
- if(!d.models?.length)d.models=[fallback];
- const installed=d.models;
+$("api").title = "Copy " + location.origin + "/v1";
+$("api").onclick = () => copy(location.origin + "/v1");
 
- const changed=model&&model.id!==d.model;
- model=fallback;
- if(changed){
-  clearChat();
-  for(const series of Object.values(tracking))series.length=0;
- }
- const name=shortName(model);
- const unloaded=!d.ready&&!d.busy&&!changing(d);
- const key=JSON.stringify([model,installed,unloaded]);
- if(key===menuKey)return;
- menuKey=key;
- title();
- $("monitorModel").textContent=name;
- $("prompt").placeholder="Message "+name+"…";
- $("prompt").setAttribute("aria-label","Message "+model.label);
- $("messages").setAttribute("aria-label","Conversation with "+model.label);
- $("chatPage").setAttribute("aria-label",model.label+" chat");
- $("monitorPage").setAttribute("aria-label",model.label+" monitor");
- $("chatLink").setAttribute("aria-label","Chat · "+model.label);
- $("monitorLink").setAttribute("aria-label","Monitor · "+model.label);
- $("settings").setAttribute("aria-label",model.label+" inference settings");
- $("fresh").setAttribute("aria-label","New chat with "+model.label);
- const select=$("chatModel");
- select.hidden=installed.length===1&&!unloaded;
- select.replaceChildren();
- $("modelLoads").replaceChildren();
- if(unloaded)select.append(new Option("Load model…",""));
- for(const m of installed){
-  const label=shortName(m);
-  select.append(new Option(label,m.id));
-  if(m.id===model.id)continue;
-  const button=document.createElement("button");
-  button.textContent="Load "+label;
-  button.title="Load "+shortName(m)+" and start a new chat";
-  button.onclick=()=>requestModel(m.id);
-  $("modelLoads").append(button);
- }
- select.value=unloaded?"":model.id;
- select.setAttribute("aria-label","Chat model · "+model.label);
+// One shared model control. Reading the catalog or changing a field never starts a worker.
+function profile(item) {
+  const match = /^doit-(nano|flash)(?:-q([123]))?$/.exec(item.id);
+  if (!match) return {id: item.id, family: item.label || item.id, weights: "Native", label: item.label || item.id};
+  const family = match[1] === "nano" ? "Nano" : "Flash";
+  const weights = match[2] ? "Q" + match[2] : "Native";
+  return {id: item.id, family, weights, label: family + " " + weights};
 }
-function update(){
- const blocked=locked(), name=model?shortName(model):"model";
- const ready=last?.ready===true;
- $("submit").innerHTML=icon(running?"stop":"send");
- $("submit").setAttribute("aria-label",running?"Stop generation":"Send message to "+name);
- $("submit").disabled=!running&&(blocked||!ready||!$("prompt").value.trim());
- $("prompt").disabled=blocked||!ready;
- $("fresh").disabled=$("settings").disabled=$("remove").disabled=blocked;
- $("attach").disabled=$("file").disabled=blocked||!ready||!last?.settings?.vision;
- $("chatModel").disabled=blocked||!last?.models?.some(m=>!ready||m.id!==model.id);
- $("power").disabled=blocked||(!ready&&!last?.models?.some(m=>m.id===model.id));
- for(const button of $("modelLoads").children)button.disabled=blocked;
- keys.forEach(k=>$(k).disabled=blocked);
- $("mtp_kv_bits").disabled=blocked||!$("mtp").checked;
- $("mtp_depth").disabled=blocked||!$("mtp").checked||!last?.settings?.mtp_depth;
+function syncModel(d) {
+  d.models = (d.models || []).map(profile);
+  const selected = d.models.find(entry => entry.id === d.model) || d.models[0] || null;
+  const changed = model && model.id !== selected?.id;
+  if (changed) clearChat();
+  if (changed || !d.ready) {
+    for (const series of Object.values(tracking)) series.length = 0;
+  }
+  if (changed || changing(d) || (last && last.ready !== d.ready) || !selected) $("modelDialog").close();
+  model = selected;
+  last = d;
+  title();
+  const label = d.ready && model ? "Message " + model.label : "Message";
+  $("prompt").setAttribute("aria-label", label);
+  $("messages").setAttribute("aria-label", d.ready && model ? "Conversation with " + model.label : "Conversation");
 }
-function showState(state,info,ready){
- $("status").textContent=state+(ready?" · HIP · "+(model?.id.includes("-q")?"MXFP4 MTP":"Native MXFP4"):"");
- $("statusDot").className=ready?"ok":"";
- $("badge").classList.toggle("ready",ready);
- $("badge").textContent=state;
- $("progress").textContent=info;
+function setWeights(preferred) {
+  if (!last) return;
+  const choices = last.models.filter(entry => entry.family === $("family").value);
+  if (!choices.length) return;
+  $("weights").replaceChildren(...choices.map(entry => new Option(entry.weights, entry.id)));
+  $("weights").value = (choices.find(entry => entry.weights === preferred) || choices[0]).id;
+  update();
 }
-function modelState(d){
- const name=shortName(model), loading=["loading","warming"].includes(d.phase);
- const ready=d.ready===true&&!changing(d);
- let state=labels[d.phase]||d.phase||"Waiting";
- if(d.phase==="idle"&&(!ready||d.busy))state=d.busy?"Busy":"Waiting";
- const pct=loading&&Number.isFinite(d.load_pct)?" · "+Math.round(d.load_pct)+"%":"";
- let info="";
- if(loading||d.phase==="unloading")info=state+" "+name+pct;
- else if(d.busy||changing(d)){
-  info=name+" · "+state;
-  if(d.phase==="prefill")info+=" · "+d.prefilled+" / "+d.prompt_tokens+" tok"+(d.block?" · Block "+d.block+"/"+d.blocks:"");
-  if(["decode","thinking"].includes(d.phase))info+=" · "+d.generated+" tok";
- }else if(!ready)info=d.error||"Load "+name+" to start chatting.";
- showState(state+pct,info,ready);
- $("power").textContent=loading||d.phase==="unloading"?state+" "+name+"…":(ready?"Unload ":"Load ")+name;
+function chooseModel() {
+  if (locked() || !model) return;
+  const families = [...new Set(last.models.map(entry => entry.family))];
+  $("family").replaceChildren(...families.map(name => new Option(name, name)));
+  $("family").value = model.family;
+  $("modelTitle").textContent = last.ready ? "Manage model" : "Load model";
+  $("load").textContent = last.ready ? "Switch model" : "Load model";
+  $("unload").hidden = !last.ready;
+  setWeights(model.weights);
+  $("modelDialog").showModal();
 }
-function meter(key,v,max){
- $(key).textContent=gb(v)+" / "+gb(max)+" GiB";
- $(key+"Bar").style.width=Math.min(100,100*v/max||0)+"%";
+$("family").onchange = () => setWeights($("weights").selectedOptions[0]?.textContent);
+$("weights").onchange = update;
+$("modelButton").onclick = $("choose").onclick = chooseModel;
+$("modelForm").onsubmit = event => {
+  event.preventDefault();
+  if (!$("load").disabled) requestModel($("weights").value);
+};
+$("unload").onclick = () => requestModel(null);
+$("power").onclick = () => last?.ready ? requestModel(null) : chooseModel();
+
+function title() {
+  document.title = "doit · " + (monitor() ? "Monitor" : "Chat") + (last?.ready && model ? " · " + model.label : "");
 }
-async function poll(){
- const id=++pollId;polling=true;
- try{
-  const r=await fetch("/api/status",{cache:"no-store"}); if(!r.ok)throw Error();
-  const d=await r.json();
-  if(id!==pollId)return;
-  if(!d.model)throw Error("Waiting for model status");
-  if(modelRequest&&(d.model!==modelRequest.id||d.ready))return;
-  last=d;syncModel(d);modelState(d);
-  if(!configuring&&d.settings)keys.forEach(k=>{
-   const input=$(k);if(input===document.activeElement&&input.value!=="")return;
-   const value=k==="mtp_depth"?(d.settings[k]??1):d.settings[k];
-   if(input.type==="checkbox")input.checked=value;
-   else if(value!==undefined&&input.value!==String(value))input.value=String(value);
+function route() {
+  $("monitorPage").hidden = !monitor();
+  $("chatPage").hidden = monitor();
+  for (const link of document.querySelectorAll("nav a")) {
+    const active = (link.id === "monitorLink") === monitor();
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  title();
+  update();
+  if (monitor()) charts();
+}
+for (const link of document.querySelectorAll("nav a")) link.onclick = event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  if (link.pathname !== location.pathname) history.pushState({}, "", link.href);
+  route();
+};
+window.onpopstate = route;
+function toggleTools(show) {
+  $("moreTools").setAttribute("aria-expanded", String(show));
+}
+$("moreTools").onclick = () => toggleTools($("moreTools").getAttribute("aria-expanded") !== "true");
+document.addEventListener("click", event => {
+  if (!event.target.closest("#moreTools")) toggleTools(false);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && $("moreTools").getAttribute("aria-expanded") === "true") {
+    toggleTools(false);
+    $("moreTools").focus();
+  }
+});
+$("settings").onclick = () => $("config").showModal();
+$("contextButton").onclick = () => {
+  $("config").showModal();
+  $("context").focus();
+};
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.addEventListener("click", event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right ||
+        event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
   });
+}
+function setTheme(light) {
+  const theme = light ? "light" : "dark";
+  document.documentElement.dataset.theme = theme;
+  $("theme").innerHTML = icon(light ? "moon" : "sun") + "<span>" + (light ? "Dark mode" : "Light mode") + "</span>";
+  $("theme").title = light ? "Switch to dark mode" : "Switch to light mode";
+  $("theme").setAttribute("aria-label", $("theme").title);
+  try { localStorage.setItem("doit.theme", theme) } catch {}
+  charts();
+}
+$("theme").onclick = () => setTheme(document.documentElement.dataset.theme !== "light");
+
+// Static linework keeps the idle page free of animation and GPU activity.
+function drawWaves() {
+  const waves = $("waves");
+  for (let i = 0; i < 26; i++) {
+    const f = i / 25;
+    const path = document.createElementNS(waves.namespaceURI, "path");
+    path.setAttribute("d", [
+      "M-10 " + (116 + f * 92),
+      "C175 " + (318 - f * 156) + " 290 " + (14 + f * 244) + " 470 " + (116 + f * 65),
+      "S699 " + (239 - f * 182) + " 858 " + (171 - f * 42),
+      "S1110 " + (282 - f * 318) + " 1240 " + (168 - f * 55),
+      "S1410 " + (88 + f * 220) + " 1450 " + (110 + f * 85)
+    ].join(" "));
+    waves.append(path);
+  }
+}
+function charts() {
+  if (!monitor() || !last?.ready) return;
+  for (const [id, series] of Object.entries(tracking)) {
+    const canvas = $(id), w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) continue;
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = w * ratio;
+    canvas.height = h * ratio;
+    const ctx = canvas.getContext("2d");
+    const style = getComputedStyle(canvas);
+    ctx.scale(ratio, ratio);
+    const high = id === "gpuChart" ? 100 : Math.max(1, ...series) * 1.12;
+    ctx.strokeStyle = style.getPropertyValue("--line");
+    ctx.setLineDash([3,4]);
+    for (let j = 0; j <= 3; j++) {
+      const y = j * (h - 8) / 3 + 4;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+    if (!series.length) continue;
+    const gradient = ctx.createLinearGradient(0, 0, 0, h);
+    gradient.addColorStop(0, style.color);
+    gradient.addColorStop(1, "transparent");
+    const x = i => 3 + (i + 60 - series.length) * (w - 6) / 59;
+    const y = n => h - 4 - n / high * (h - 8);
+    ctx.setLineDash([]);
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = style.color;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    series.forEach((n, i) => ctx.lineTo(x(i), y(n)));
+    ctx.stroke();
+    const right = x(series.length - 1);
+    ctx.lineTo(right, h);
+    ctx.lineTo(x(0), h);
+    ctx.closePath();
+    ctx.fillStyle = gradient;
+    ctx.globalAlpha = 0.24;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.globalAlpha = 1;
+    ctx.arc(right, y(series.at(-1)), 2.6, 0, Math.PI*2);
+    ctx.fillStyle = style.color;
+    ctx.fill();
+  }
+}
+window.onresize = charts;
+
+function update() {
+  const blocked = locked(), ready = last?.ready === true;
+  const name = model?.label || "model";
+  $("submit").innerHTML = icon(running ? "stop" : "send");
+  $("submit").setAttribute("aria-label", running ? "Stop generation" : "Send message to " + name);
+  $("submit").disabled = !running && (blocked || !ready || !$("prompt").value.trim());
+  $("prompt").disabled = blocked || !ready;
+  $("fresh").hidden = monitor() || !$("welcome").hidden;
+  $("fresh").disabled = $("settings").disabled = $("remove").disabled = $("contextButton").disabled = blocked;
+  $("attach").disabled = $("file").disabled = blocked || !ready || !last?.settings?.vision;
+  $("modelButton").disabled = $("power").disabled = $("choose").disabled = blocked || !model;
+  $("unload").disabled = blocked || !ready;
+  const same = ready && $("weights").value === model?.id;
+  $("load").disabled = blocked || same || !last?.models.some(m => m.id === $("weights").value);
+  $("modelHint").hidden = !turns.length || $("weights").value === model?.id;
+
+  for (const key of keys) $(key).disabled = blocked;
+  $("mtp_kv_bits").disabled = $("mtp_depth").disabled = blocked || !$("mtp").checked;
+}
+function showState(d, target = model) {
+  const ready = !!d?.ready;
+  const loading = ["loading","warming"].includes(d?.phase);
+  const pending = loading || d?.phase === "unloading";
+  const pct = loading && Number.isFinite(d?.load_pct) ? Math.round(d.load_pct) : null;
+  const suffix = pct == null ? "" : " · " + pct + "%";
+  let state = d ? labels[d.phase] || d.phase || "Waiting" : "Offline";
+  if (d?.phase === "idle" && (!ready || d.busy)) state = d.busy ? "Busy" : "Waiting";
+  const name = (ready || loading) && target ? target.label : pending || !d ? state : "No model loaded";
+  $("modelButton").dataset.state = ready ? "ready" : pending ? "pending" : "idle";
+  $("modelName").textContent = name;
+  $("modelButton").title = ready ? "Manage model" : "Choose model";
+  $("launch").hidden = ready;
+  $("write").hidden = !ready;
+  $("choose").hidden = !target || pending || !d;
+  let message = "";
+  if (!d) message = "Connecting to the local server…";
+  else if (!target) message = "No models found. Install a complete .dt set and restart doit.";
+  else if (pending) message = state + (pct === null ? "…" : suffix);
+  else if (!ready && d.error) message = d.error;
+  $("launchText").textContent = message;
+  $("launchText").hidden = !message;
+  $("loadProgress").hidden = !loading;
+  if (pct > 0) $("loadProgress").value = pct;
+  else $("loadProgress").removeAttribute("value");
+  $("power").classList.toggle("primary", !ready && !pending);
+  $("power").querySelector("span").textContent = pending ? state + "…" : ready ? "Unload" : "Load model";
+  $("powerSymbol").setAttribute("href", ready || d?.phase === "unloading" ? "#powerIcon" : "#layers");
+  $("power").hidden = !target || !d;
+  $("badge").textContent = message || (ready ? state : "Load a model to see inference metrics.");
+  $("monitorFoot").hidden = !ready;
+  $("metrics").classList.toggle("standby", !ready);
+  renderRates(d);
+  $("details").hidden = !d;
+  $("expertPanel").hidden = $("generationDetails").hidden = !ready;
+  $("device").hidden = $("gpuName").hidden = !ready || !d.gpu_total;
+  $("status").textContent = state;
+  $("status").hidden = !ready;
+  let progress = "";
+  if (d?.phase === "prefill") {
+    progress = d.prefilled + " / " + d.prompt_tokens + " tokens" + (d.block ? " · Block " + d.block + "/" + d.blocks : "");
+  }
+  if (["decode", "thinking"].includes(d?.phase)) progress = d.generated + " tokens";
+  $("progress").hidden = !progress;
+  $("progress").textContent = progress;
+}
+
+function generationRate(d) {
+  if (!d) return null;
+  if ("tg_avg" in d) return Number.isFinite(d.tg_avg) ? d.tg_avg : null;
+  // Older servers expose the request clocks but no per-response rate.
+  const seconds = d.elapsed - d.ttft;
+  return d.generated > 1 && seconds > 0 ? (d.generated - 1) / seconds : null;
+}
+
+function renderRates(d) {
+  const ready = d?.ready && d.phase !== "encoding";
+  const cached = ready && d.prompt_tokens > 0 && d.prefix_tokens === d.prompt_tokens;
+  const pp = cached ? "Cached" : ready && d.prefill_tps > 0 ? d.prefill_tps.toFixed(2) : "—";
+  const tg = ready ? generationRate(d) : null;
+  const gpu = d?.ready && Number.isFinite(d.gpu_busy) ? d.gpu_busy.toFixed(1) : "—";
+  $("chatPP").textContent = $("pp").textContent = pp;
+  $("chatPPUnit").hidden = $("ppUnit").hidden = cached;
+  $("chatTG").textContent = $("tps").textContent = tg == null ? "—" : tg.toFixed(2);
+  $("chatGPU").textContent = $("busy").textContent = gpu;
+}
+
+function meter(key, v, max) {
+  $(key).textContent = max ? gb(v) + " / " + gb(max) + " GiB" : "—";
+  $(key + "Bar").style.width = Math.min(100, 100 * v / max || 0) + "%";
+}
+function renderStatus(d) {
+  syncModel(d);
+  showState(d);
+  if (!configuring && d.settings) for (const key of keys) {
+    const input = $(key);
+    if (input === document.activeElement) continue;
+    const value = d.settings[key];
+    if (input.type === "checkbox") input.checked = value;
+    else if (value !== undefined && input.value !== String(value)) input.value = String(value);
+  }
+  const kv = bits => ({16: "BF16", 8: "FP8", 4: "FP4"})[bits] || "—";
+  const cfg = d.settings || {};
+  $("attnName").textContent = d.attention_backend || (cfg.flash_attention ? "HIP FlashAttention" : "PyTorch reference");
+  $("kvName").textContent = d.kv_format || kv(cfg.kv_bits);
+  $("mtpKvName").textContent = cfg.mtp ? d.mtp_kv_format || kv(cfg.mtp_kv_bits) : "Off";
+  const cw = !d.context ? "" : d.context === 1048576 ? "1M" : (d.context / 1024) + "K";
+  $("windowSize").textContent = cw;
+  meter("ram", d.ram_total - d.ram_available, d.ram_total);
+  $("cpu").textContent = d.cpu == null ? "—" : d.cpu.toFixed(0) + "%";
+  $("cpuBar").style.width = (d.cpu || 0) + "%";
+  $("configInfo").textContent = configuring ? "Applying settings…" : "Changes apply to local requests.";
+  $("attach").title = cfg.vision ? "Attach image" : "Enable vision in settings to attach an image";
+  if (!d.ready) return;
+  const used = (turns.length || running) ? (d.prompt_tokens || 0) + (d.generated || 0) : 0;
+  $("tokens").textContent = (used ? used.toLocaleString() + " / " : "") + cw;
+  $("contextButton").style.setProperty("--usage", Math.min(100, 100 * used / d.context || 0) + "%");
   $("gpuName").textContent=d.gpu||"—";
   meter("gpu",d.gpu_allocated||0,d.gpu_total);
   const showShared=d.shared_used!=null&&d.shared_total>0;
@@ -177,9 +340,6 @@ async function poll(){
   if(showShared)meter("shared",d.shared_used,d.shared_total);
   $("dedicatedRow").hidden=d.dedicated_used==null||!d.dedicated_total;
   $("dedicated").textContent=gb(d.dedicated_used)+" / "+gb(d.dedicated_total)+" GiB";
-  meter("ram",d.ram_total-d.ram_available,d.ram_total);
-  $("cpu").textContent=d.cpu==null?"—":d.cpu.toFixed(0)+"%";
-  $("tps").textContent=d.tps?d.tps.toFixed(2):"—";
   $("ttft").textContent=d.ttft?d.ttft.toFixed(2)+" s":"—";
   $("hit").textContent=d.routes?(100*d.cache_hits/d.routes).toFixed(1)+"%":"—";
   $("hitBar").style.width=(d.routes?100*d.cache_hits/d.routes:0)+"%";
@@ -190,54 +350,60 @@ async function poll(){
   $("readLabel").textContent="Expert reads"+(d.expert_drive?" · "+d.expert_drive:"");
   $("read").textContent=d.read_bytes>=1073741824?gb(d.read_bytes)+" GiB":((d.read_bytes||0)/1048576).toFixed(1)+" MiB";
   $("prefix").textContent=(d.prefix_tokens||0)+" tok";
-  if($("ppReadsRow") && $("ppWaitRow")){
-    const flash=d.model==="doit-flash" && d.ready && d.prefill_records!=null;
-    $("ppReadsRow").hidden=$("ppWaitRow").hidden=!flash;
-    if(flash){
-      const prefill=d.phase==="prefill";
-      const bytes=prefill?d.read_bytes:d.prefill_bytes;
-      const wait=prefill?d.host_wait_s:d.prefill_wait_s;
-      $("ppReads").textContent=d.prompt_tokens?gb(bytes)+" GiB":"—";
-      $("ppWait").textContent=d.prompt_tokens?(wait||0).toFixed(2)+" s":"—";
-    }
+  const showReads = d.prefill_records != null && d.prompt_tokens > 0;
+  $("ppReadsRow").hidden = $("ppWaitRow").hidden = !showReads;
+  if (showReads) {
+    const prefill = d.phase === "prefill";
+    const bytes = prefill ? d.read_bytes : d.prefill_bytes;
+    const wait = prefill ? d.host_wait_s : d.prefill_wait_s;
+    $("ppReads").textContent = gb(bytes) + " GiB";
+    $("ppWait").textContent = (wait || 0).toFixed(2) + " s";
   }
   const depth=d.busy?(d.mtp_active_depth??d.mtp_depth):d.mtp_depth;
   $("mtpResident").textContent=d.ready?(d.mtp_resident||0)+" / 512"+(d.mtp_pinned?" · Pinned":""):"—";
   $("mtpHits").textContent=d.mtp_routes?(100*d.mtp_hits/d.mtp_routes).toFixed(1)+"%":"—";
   $("mtpReads").textContent=d.mtp_routes?String(d.mtp_reads):"—";
-  $("attnName").textContent=d.ready?d.attention_backend||"—":"—";
-  $("kvName").textContent=d.ready?d.kv_format||"—":"—";
-  $("mtpKvName").textContent=d.ready?d.mtp_kv_format||"—":"—";
   $("mtpLabel").textContent=(depth?"MTP"+depth:"MTP")+" accepted";
   $("mtpCount").textContent=depth?d.accepted+" / "+d.drafted:"Off";
   $("perCheck").textContent=d.verify_passes?(d.target_tokens/d.verify_passes).toFixed(2):"—";
-  const cw=!d.context?"":d.context===1048576?"1M":(d.context/1024)+"K";
-  $("tokens").textContent=d.ready?((turns.length||running)?((d.prompt_tokens||0)+(d.generated||0)).toLocaleString()+" / ":"")+cw:"";
-  const cached=d.prompt_tokens>0&&d.prefix_tokens===d.prompt_tokens;
-  const pp=cached?"Cached":d.prefill_tps?d.prefill_tps.toFixed(2):"—";
-  $("ppTg").textContent=d.ready?"PP "+pp+"   ·   TG "+$("tps").textContent+" tok/s":"";
-  $("pp").textContent=pp;$("ppUnit").hidden=cached;
   $("prefilled").textContent=d.prompt_tokens?d.prefilled+" / "+d.prompt_tokens+" tok":"—";
-  $("windowSize").textContent=cw;
-  $("busy").textContent=d.gpu_busy==null?"—":d.gpu_busy.toFixed(1);
   const avg=k=>d[k+"_gpu_samples"]?d[k+"_gpu_average"].toFixed(1)+"%":"—";
   $("phaseAvgs").textContent=avg("prefill")+" / "+avg("decode");
   $("thought").textContent=(d.thinking_tokens||0).toLocaleString();
   $("generated").textContent=(d.generated||0).toLocaleString();
   $("saved").textContent=(d.group_savings||0).toLocaleString();
   $("monitorFoot").textContent="Last 60 seconds"+(d.gpu_scope?" · "+d.gpu_scope:"");
-  $("configInfo").textContent=configuring?"Applying settings…":"Changes apply to local requests.";
-  $("attach").title=d.settings?.vision?"Attach image":"Enable vision in settings to attach an image";
-  const series={ppChart:d.phase==="prefill"?d.prefill_tps:0,chart:["decode","thinking"].includes(d.phase)?d.tps:0,gpuChart:d.gpu_busy||0};
+  const series = {
+    ppChart: d.phase === "prefill" ? d.prefill_tps : 0,
+    chart: ["decode", "thinking"].includes(d.phase) ? generationRate(d) || 0 : 0,
+    gpuChart: d.gpu_busy || 0,
+  };
   for(const key in series){tracking[key].push(series[key]);if(tracking[key].length>60)tracking[key].shift()}
   charts();
- }catch{
-  if(id!==pollId)return;
-  last=null;showState("Offline","Connecting to server…",false);
-  $("ppTg").textContent="";
- }finally{
-  if(id===pollId){polling=false;update()}
- }
+}
+
+async function poll() {
+  if (modelRequest) return;
+  const id = ++pollId;
+  polling = true;
+  try {
+    const response = await fetch("/api/status", {cache: "no-store"});
+    if (!response.ok) throw Error("Status unavailable");
+    const d = await response.json();
+    if (id !== pollId) return;
+    renderStatus(d);
+  } catch {
+    if (id !== pollId) return;
+    last = null;
+    $("modelDialog").close();
+    showState(null);
+    title();
+  } finally {
+    if (id === pollId) {
+      polling = false;
+      update();
+    }
+  }
 }
 async function post(path,body={}){
  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
@@ -256,28 +422,28 @@ for(const key of keys)$(key).onchange=async()=>{
  }catch(e){toast(e.message)}
  finally{configuring=false;e.blur();await poll()}
 };
-async function requestModel(id){
- if(locked())return;
- const unload=id===null;
- const target=unload?model:last.models.find(m=>m.id===id);
- if(!target||(!unload&&id===model.id&&last.ready))return;
- const body=unload||id===model.id?{}:{model:id};
- // Invalidate status reads started before this explicit user action.
- ++pollId;polling=false;modelRequest=target;menuKey="";
- const state=unload?"Unloading":"Loading";
- showState(state,state+" "+shortName(target)+"…",false);
- $("power").textContent=state+" "+shortName(target)+"…";
- $("ppTg").textContent="";
- update();
- try{await post(unload?"/api/unload":"/api/load",body)}
- catch(e){toast(e.message)}
- finally{
-  modelRequest=null;last=null;
-  await poll();
- }
+async function requestModel(id) {
+  if (locked()) return;
+  const unload = id === null;
+  const target = unload ? model : last.models.find(m => m.id === id);
+  if (!target || (unload ? !last.ready : (last.ready && id === model.id))) return;
+  $("modelDialog").close();
+  // Discard old status responses until this explicit request has reached the service.
+  ++pollId;
+  polling = false;
+  modelRequest = true;
+  showState({ready: false, phase: unload ? "unloading" : "loading"}, target);
+  update();
+  try {
+    if (unload) await post("/api/unload");
+    else await post("/api/load", {model: id});
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    modelRequest = false;
+    await poll();
+  }
 }
-$("chatModel").onchange=e=>{if(e.target.value)requestModel(e.target.value)};
-$("power").onclick=()=>requestModel(last?.ready?null:model?.id);
 function scrollBottom(){const s=$("scroll");s.scrollTop=s.scrollHeight}
 function addRow(role,text,image,author){
  $("welcome").hidden=true;$("chatPage").classList.remove("empty");
@@ -354,7 +520,7 @@ $("file").onchange=()=>{
 function clearChat(){
  turns=[];$("messages").replaceChildren();$("welcome").hidden=false;
  removeImage();$("prompt").value="";$("prompt").style.height="auto";
- $("chatPage").classList.add("empty");$("tokens").textContent="";
+ $("chatPage").classList.add("empty");$("tokens").textContent=$("windowSize").textContent;$("contextButton").style.removeProperty("--usage");
 }
 $("fresh").onclick=()=>{if(locked())return;clearChat();update();$("prompt").focus()};
 $("prompt").oninput=()=>{const p=$("prompt");p.style.height="auto";p.style.height=p.scrollHeight+"px";update()};
@@ -362,7 +528,7 @@ $("prompt").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.pre
 async function submit(){
  if(running){await post("/api/cancel").catch(e=>toast(e.message));return}
  const input=$("prompt"),q=input.value.trim();if(!q||locked()||last.ready!==true)return;
- const modelId=last.model, author=shortName(model), conversation=turns;
+ const modelId=last.model, author=model.label, conversation=turns;
  if(pendingImage&&turns.some(t=>Array.isArray(t.content))){toast("Start a new chat to attach another image.");return}
  const content=pendingImage?[{type:"image_url",image_url:{url:pendingImage}},{type:"text",text:q}]:q;
  const user={role:"user",content};running=true;addRow("user",q,pendingImage);
@@ -395,11 +561,21 @@ async function submit(){
   else {if(thought)thought.finish();target.textContent="Generation ended."}
   await poll();
   let info=document.createElement("div");info.className="meta";
-  let btn=document.createElement("button");btn.innerHTML=icon("copy");btn.title="Copy";btn.onclick=()=>copy(result);
-  info.append(btn,document.createTextNode((usage?usage.completion_tokens+" tok":"")+(last?.tps?" · "+last.tps.toFixed(2)+" tok/s":"")+(reason==="length"?" · Token limit":"")));
+  let btn=document.createElement("button");btn.innerHTML=icon("copy");btn.title="Copy response";btn.setAttribute("aria-label",btn.title);btn.onclick=()=>copy(result);
+  const tg = usage && "tg_avg" in usage ? usage.tg_avg :
+    (last?.model === modelId && usage?.completion_tokens === last.generated ? generationRate(last) : null);
+  const average = tg == null ? "" : " · TG avg " + tg.toFixed(2) + " tok/s";
+  info.append(btn,document.createTextNode((usage?usage.completion_tokens+" tok":"")+average+(reason==="length"?" · Token limit":"")));
   target.after(info);
  }catch(e){target.textContent="Request failed · "+e.message;if(conversation===turns&&!input.value)input.value=q}
  finally{running=false;input.oninput();scrollBottom();await poll()}
 }
 $("submit").onclick=submit;
-update();poll();setInterval(()=>{if(!polling)poll()},1000);
+
+drawWaves();
+let light = false;
+try { light = localStorage.getItem("doit.theme") === "light" } catch {}
+setTheme(light);
+route();
+poll();
+setInterval(() => { if (!polling) poll() }, 1000);

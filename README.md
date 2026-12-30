@@ -10,7 +10,7 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-doit runs each preview from three `.dt` files. The engine preloads frequent experts into GPU and host memory before starting a loopback web server. HIP kernels read native MXFP4 and Nano or Flash Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
+doit runs each preview from three `.dt` files. The local web interface starts with no model loaded. Select **Load model** to start the GPU worker and preload experts into GPU and host memory. HIP kernels read native MXFP4 and Nano or Flash Q3, Q2 or Q1 expert records directly from packed GPU buffers. In automatic mode priority goes to the 512 MTP experts. With enough memory, those rows stay on the GPU in numeric order. The remaining space is allocated using per-layer routing diversity. The CPU schedules missing records and groups nearby file reads. Flash uses a dedicated transfer stream, a calibrated expert cache, and reusable token-prefix states. See [Flash prefill measurements and first-load costs](docs/flash.md#flash-prefill). No inference requests are sent to a model provider.
 
 **Prefill and repeat requests.** In [alternating Nano measurements](docs/benchmarks.md#wmma-prefill-and-vectorized-kernels) on a Radeon 8060S, a fully GPU-resident Nano Q1 run processed a new 4,044-token document at 727.59 PP tok/s with a 5.57 s first token, compared with 328.38 tok/s and 12.33 s at the prior revision. With 240 GPU slots and the Native expert file on NVMe, the same document improved from 315.90 to 457.47 PP tok/s and from 12.82 to 8.86 s TTFT. Repeating the document after a short exchange took 0.022–0.023 s, and a different question sharing 4,029 tokens took 0.217–0.242 s. Results depend on the workload, memory budget and storage.
 
@@ -18,7 +18,7 @@ Nano and Flash share a grouped HIP prefill kernel, an in-memory prefix cache and
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/chat-light.png">
-  <img src="docs/assets/chat.png" alt="doit Chat with a Thinking selector and PP and TG readouts">
+  <img src="docs/assets/chat.png" alt="doit start screen with manual model loading, PP, average TG and GPU utilization">
 </picture>
 
 ## Model downloads
@@ -33,12 +33,14 @@ Nano and Flash share a grouped HIP prefill kernel, an in-memory prefix cache and
 
 Use Python 3.12 with an AMD ROCm build of PyTorch and HIP RTC. See [the platform checks](agent.md#1-check-the-host) first. The tested device is a Radeon 8060S on Windows with 64 GiB of unified memory. The Ubuntu path has not been verified on hardware. This preview targets a single RDNA 3 or 4 GPU and one active chat request.
 
+**Already set up?** Double-click `doit.cmd` on Windows or run `bash run.sh` on Ubuntu. The launcher opens [Chat](http://127.0.0.1:8080/) and reuses an existing doit server on the selected port. Keep the server terminal open while using doit.
+
 **Windows PowerShell**
 
 ```powershell
 python -m venv --system-site-packages .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\run.ps1 -Prepare
+.\doit.cmd
 ```
 
 **Ubuntu**
@@ -46,18 +48,20 @@ python -m venv --system-site-packages .venv
 ```bash
 python3.12 -m venv --system-site-packages .venv
 .venv/bin/python -m pip install -r requirements.txt
-bash run.sh --prepare
+bash run.sh
 ```
 
-The first preparation downloads 63.33 GB from the [official Nano repository](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18), converts the weights locally, and verifies the reconstructed source files. Allow at least 130 GB of free disk space. For later starts, use `.\run.ps1` or `bash run.sh` without the preparation flag.
+If you already have a complete [DT set](docs/download.md), skip preparation. To prepare Nano Native from the original weights, replace the last command above with `.\run.ps1 -Prepare` or `bash run.sh --prepare`. Preparation downloads 63.33 GB from the [official Nano repository](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18), converts the weights locally, and verifies the reconstructed source files. Allow at least 130 GB of free disk space. For later starts, use `.\run.ps1` or `bash run.sh` without the preparation flag.
 
-Open [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monitor) after the terminal reports **Nano DT ready**. At startup, use the terminal for preload progress. A model unload button is available on Monitor.
+In [Chat](http://127.0.0.1:8080/chat) or [Monitor](http://127.0.0.1:8080/monitor), choose **Load model**, select the model family and weights, then confirm. Wait for **Ready**. You can change inference settings before loading.
 
 ## Model switching
 
-The application discovers complete, validated DT profiles in sibling folders. Select **Nano**, an installed **Nano Q** profile, **Flash** or an installed **Flash Q** profile from the composer or use the model controls in Monitor. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. For quantized Nano, pass `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1`; for quantized Flash, pass `doit-flash-q3`, `doit-flash-q2` or `doit-flash-q1`. Wait for `/health` to report the requested model as ready. Only one model is resident. The default is Nano.
+The application discovers complete, validated DT profiles in sibling folders. Select the model name at the top center to switch or unload it. Monitor also has a direct **Unload** button. Switching releases the old GPU worker first and clears the conversation. Use `POST /api/load` with `{"model":"doit-flash"}` or `{"model":"doit-nano"}` to switch through the API. For quantized Nano, pass `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1`; for quantized Flash, pass `doit-flash-q3`, `doit-flash-q2` or `doit-flash-q1`. Wait for `/health` to report the requested model as ready. Only one model can be resident. The `--model` flag preselects an installation. The server waits for an explicit load request.
 
 ## Local API
+
+Before using the example, load Nano Native in the interface or send `POST /api/load` with `{"model":"doit-nano"}`. Wait for `/health` to return HTTP 200.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -83,7 +87,7 @@ The web chat displays streamed thinking in a collapsible section and adds a copy
 
 ![Nano returning a Python function in a fenced code block](docs/assets/coding.png)
 
-This test used a per-request Low override while the global selector stayed on Off.
+This earlier example used a per-request Low override while the global selector stayed on Off.
 </details>
 
 <details>
@@ -94,16 +98,18 @@ This test used a per-request Low override while the global selector stayed on Of
 
 ## Monitor
 
-![Monitor showing PP, TG, GPU activity, cache residency and session metrics](docs/assets/dashboard.png)
+![Idle Monitor with PP, average TG, GPU utilization, hardware and session settings](docs/assets/dashboard.png)
 
-PP measures uncached prompt processing. TG measures generated tokens after the first token, including any thinking tokens. The GPU counter reports the busiest compute or 3D engine of this process on Windows. Linux reports device-wide activity from DRM when available. File-read bytes count application requests, including reads the operating system satisfies from memory.
+This offline preview uses sample hardware readings. Loading a model reveals the live graphs and expert cache.
+
+Chat and Monitor show PP, average TG and GPU utilization. A dash means no measurement is available. PP counts uncached input tokens per second. TG divides the number of tokens generated after the first by the elapsed time since the first token, including thinking tokens. The final average stays with the response. The GPU counter reports the busiest compute or 3D engine of this process on Windows. Linux reports device-wide activity from DRM when available. File-read bytes count application requests, including reads the operating system satisfies from memory.
 
 ## Scope
 
 - The native converter preserves all 60,861 tensors, including MTP, shared experts, image encoder and adapter. See [the verification report](reports/nano-native.json).
 - The native runtime uses BF16 projections, FP32 recurrent state and routing, and the original MXFP4 expert values. It does not emulate the reference server's FP8 activation path. Bit-exact recovery applies to the files. Numerical parity with the official model server is unverified.
 - The 1M selection sets the context budget. Full 1M-token generation has not been validated. See [measured limits](docs/benchmarks.md).
-- Flash text generation has been smoke-tested on a 64 GiB Windows APU. Flash vision and long-context quality have not been validated. Nano-only [Q profiles](docs/quant.md) compress routed FFNs and retain the original MXFP4 draft experts. Do not rename GGUF or safetensors files to `.dt`.
+- Flash text generation has been smoke-tested on a 64 GiB Windows APU. Flash vision and long-context quality have not been validated. Nano and Flash [Q profiles](docs/quant.md) compress routed FFNs and retain the original MXFP4 draft experts. Do not rename GGUF or safetensors files to `.dt`.
 
 ## License and attribution
 

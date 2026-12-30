@@ -10,4 +10,4 @@ if [[ "${1:-}" == "--prepare" ]]; then
     shift
     "$python" -u -m doit_dt prepare
 fi
-exec "$python" -u server.py "$@"
+exec "$python" -u server.py --open-browser "$@"

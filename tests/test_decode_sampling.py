@@ -103,6 +103,21 @@ def decode(model, depth=3, temperature=0.0, cancel_at=None, effort="off"):
 
 
 class VerificationTests(TestCase):
+    def test_tg_is_the_average_across_uneven_token_intervals(self):
+        for depth in (0, 3):
+            model = ScriptedDecoder([1000] * 5, [1000] * 3)
+            # Start, prefill, prefill complete, five token timestamps.
+            with patch("doit_runtime.generate.time") as clock:
+                clock.perf_counter.side_effect = [0, 4, 5, 6, 9, 9, 9, 10]
+                self.assertEqual(decode(model, depth)[1], "length")
+            self.assertEqual(model.stats["ttft"], 6)
+            self.assertEqual(model.stats["tps"], 1.0)
+
+    def test_one_token_has_no_generation_interval(self):
+        model = ScriptedDecoder([1000])
+        decode(model)
+        self.assertEqual(model.stats["tps"], 0)
+
     def test_sample_order_and_rng_match_serial_decode(self):
         for depth in range(4):
             model = ScriptedDecoder([1000] * 24, [1000] * 72)

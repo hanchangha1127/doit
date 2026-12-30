@@ -72,10 +72,12 @@ Do not publish an incomplete directory. If a conversion was interrupted, inspect
 
 ## 4. Start the engine
 
+Double-click `doit.cmd` on Windows or run `bash run.sh` on Ubuntu after setting up the environment. The launcher opens the local UI in the default browser. Launching again connects to an existing doit instance on that port and preserves its session. To run without opening a browser, use `.\run.ps1 -NoBrowser`, `bash run.sh --no-browser` or `python server.py`.
+
 | Task | PowerShell | Ubuntu |
 | --- | --- | --- |
 | Prepare and start using defaults | `.\run.ps1 -Prepare` | `bash run.sh --prepare` |
-| Start an already converted set | `.\run.ps1` | `bash run.sh` |
+| Open the UI with installed sets | `.\run.ps1` | `bash run.sh` |
 | Custom model directory | `.\run.ps1 -ModelDir 'D:\models\nano'` | `bash run.sh --model-dir /models/nano-dt` |
 
 For explicit overrides, use your environment's Python to run `server.py --model-dir PATH --port 8080 --slots 0 --policy adaptive --prefill-chunk 4096`. Pick a smaller chunk on devices with less available memory. Run only one engine for a given GPU during measurements.
@@ -92,7 +94,9 @@ For a local preference with the default model directory, put `{"expert_dir":"C:/
 
 The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch reservations. Monitor separates device tensors from dedicated and shared GPU memory used by the process. These counters overlap. Do not add them together to estimate free RAM.
 
-**Startup order.** The worker opens the DT files, compiles the HIP kernels, loads text and MTP tensors, and populates expert caches. The web server binds to `127.0.0.1` only after the preload succeeds. Wait for the selected model's `DT ready` message. If startup fails, read the first exception in the terminal. The address is intentionally unavailable while loading.
+**Manual loading.** A fresh server discovers local DT headers and serves the UI on `127.0.0.1` with no GPU worker. The `--model` argument preselects a profile. Choose **Load model**, select the family and weights, then confirm to launch the worker. It compiles HIP kernels, loads the core and MTP tensors, and prepares the expert caches. The UI stays available during loading. Once ready, the centered model name opens the switch and unload controls.
+
+With no complete sets installed, the UI shows a setup message. Add a complete DT set and restart the server to refresh discovery.
 
 - [Chat](http://127.0.0.1:8080/chat) has a message composer, a Thinking menu, and no example prompts.
 - [Monitor](http://127.0.0.1:8080/monitor) shows PP, TG, GPU activity, memory, file-read requests, expert hits, MTP acceptance and token counts. Switching tabs within the app keeps the conversation in memory. Reloading the page clears the UI conversation.
@@ -103,17 +107,23 @@ The Windows gfx1151 path cross-checks memory against the WDDM budget and PyTorch
 - Vision starts disabled. Enable it before attaching an image. One PNG, JPEG or WebP image up to 8 MiB and 16 million pixels is accepted per request. Use a new chat to replace the image. The tokenizer's image processor converts pixels to patches.
 - Choose 16K, 32K, 64K, 128K, 256K, 512K or 1M. The default is 131,072 tokens. This is a combined prompt and generation budget. Long inputs can be slow. The upper setting is not a throughput or full-context quality guarantee.
 - The model's official reasoning levels are Low, High and Max. High is the default. Off is a local direct-answer template using an empty thinking span. Thinking tokens consume the context budget. The chat page streams Nano's thinking text in a collapsible panel. Final answers and fenced code blocks are separate. Only the final answer is added to subsequent messages. Off requests a direct answer.
-- Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload model** on Monitor. The model runs in its own process. Unload waits for that process to exit, including its core tensors, host transfers, experts and HIP context. The HTTP service remains online, and /health returns 503 until reload completes. Loading again reinitializes the runtime and caches. Check worker_pid and core_loaded on the status endpoint.
+- Stop the foreground process with Ctrl+C. To release weights while keeping HTTP available, select **Unload** on Monitor. The model runs in its own process. Unload waits for that process to exit, including its core tensors, host transfers, experts and HIP context. The HTTP service remains online, and /health returns 503 until reload completes. Loading again reinitializes the runtime and caches. Check worker_pid and core_loaded on the status endpoint.
 
 ### Flash prefill checks
 
-A new Flash load may compute and save the fixed, empty chat header and its shared reasoning-mode prefix under `.runtime/flash-template/` before the server is ready. This is a local runtime cache and is not distributed with the model. A missing or damaged primary header is rebuilt on startup. Optional headers are used only after an exact token and checksum match. Live conversations are cached only in the worker's memory. The status response separates live snapshot storage (`prefix_bytes`) from the current limit (`prefix_budget_bytes`). This limit is recalculated at request start from host and device headroom, up to 384 MiB. The selected empty template has its own reserved slot. Reusing an exact prefix avoids the corresponding main-model work.
+A new Flash load may compute and save the fixed, empty chat header and its shared reasoning-mode prefix under `.runtime/flash-template/` before the model is ready. This is a local runtime cache and is not distributed with the model. A missing or damaged primary header is rebuilt on startup. Optional headers are used only after an exact token and checksum match. Live conversations are cached only in the worker's memory. The status response separates live snapshot storage (`prefix_bytes`) from the current limit (`prefix_budget_bytes`). This limit is recalculated at request start from host and device headroom, up to 384 MiB. The selected empty template has its own reserved slot. Reusing an exact prefix avoids the corresponding main-model work.
 
 Run `python bench_flash_prefill.py --document` on an idle Flash server to measure the first request, a repeat, a follow-up and two different questions on a common document. The included `flash_warm.json` holds aggregate counts from the fixed synthetic corpus in `calibrate_flash.py`. If regenerating for comparison, unload the server first and pass a new output file to `python calibrate_flash.py --output other-profile.json`.
 
 ## 5. Call the local API
 
-The base URL is `http://127.0.0.1:8080/v1`. The default ID is `doit-nano`. Use `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1` for [Nano quantizations](docs/quant.md). Select `doit-flash` for the experimental Flash runtime. `/v1/models` lists installed profiles and marks the active one. Include the active ID in chat requests. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.
+The base URL is `http://127.0.0.1:8080/v1`. Nano Native uses `doit-nano`. Use `doit-nano-q3`, `doit-nano-q2` or `doit-nano-q1` for [Nano quantizations](docs/quant.md). Select `doit-flash` for the experimental Flash runtime. `/v1/models` lists installed profiles and marks the active one. Include the active ID in chat requests. It is a single-user service without authentication. Keep it on loopback. A second concurrent request returns HTTP 429.
+
+For a fresh server, request Nano Native once in the UI or through the API. The load is asynchronous. Wait for `GET /health` to return HTTP 200 for the requested ID before running either chat example. During loading, inspect `GET /api/status` for progress or errors.
+
+```bash
+curl http://127.0.0.1:8080/api/load -H 'Content-Type: application/json' -d '{"model":"doit-nano"}'
+```
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/health
@@ -135,13 +145,15 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 To receive the local model's separate thinking channel, send `"stream": true` and `"include_reasoning": true`. The server emits `delta.reasoning_content` separately from `delta.content`. With the default `include_reasoning=false` the API returns answer text only. An active browser tab needs a refresh after a web update. Save important conversations first.
 
+`GET /api/status` exposes `tg_avg` as the current request's cumulative generation rate. The same average appears in `usage.tg_avg` for a completed response. For streaming, request `stream_options.include_usage`. The rate is `(generated - 1) / (elapsed - ttft)` in tokens per second. It is `null` until there is a measurable interval between tokens.
+
 Streaming sends SSE `data:` events ending in `[DONE]`. Non-streaming returns a single completion object. The API supports text roles system, user and assistant, ending with a user turn. For images use a user content list containing a `text` part and an `image_url` part with an inline data URL. External URLs are rejected. Tool calls and multiple completions are unsupported.
 
 Defaults are `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The caller can override these per request. Set `temperature=0` for greedy evaluation. There is no output length control on the website. For API automation, optional `max_tokens` or `max_completion_tokens` can set an upper bound within the active context.
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/health` | GET | Readiness |
+| `/health` | GET | Model readiness. HTTP 503 while unloaded or loading, HTTP 200 when ready |
 | `/api/status` | GET | Live metrics and settings |
 | `/api/settings` | POST | Partial JSON update, e.g. `{"context":131072,"vision":false,"mtp":true,"mtp_depth":3,"kv_bits":8,"mtp_kv_bits":4,"flash_attention":true,"thinking":"high"}` |
 | `/api/cancel` | POST | Stop an active generation at a safe boundary |

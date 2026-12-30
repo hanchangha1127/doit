@@ -10,6 +10,7 @@ import psutil
 import torch
 from doit_dt.format import FLASH
 from .memory import headroom
+from .metrics import average_tg
 from .context import TOP
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from .vision import encode
@@ -319,22 +320,19 @@ def generate(model, prepared, settings, emit, cancelled, emit_reasoning=None):
     tok = model.tokenizer.instruct_tokenizer.tokenizer
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     thought_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    first = None
     thinking = False
 
     def pick(logits):
         return sample(logits, temp, top_p, min_p, thinking, effort != "off" and not stats["generated"])
 
     def push(t):
-        nonlocal first, thinking
-        now = time.perf_counter()
-        stats["generated"] += 1
-        stats["elapsed"] = now - start
-        if first is None:
-            first = now
-            stats["ttft"] = now - start
-        elif now > first:
-            stats["tps"] = (stats["generated"] - 1) / (now - first)
+        nonlocal thinking
+        elapsed = time.perf_counter() - start
+        generated = stats["generated"] + 1
+        ttft = elapsed if generated == 1 else stats["ttft"]
+        # Publish the count and both clocks together, including accepted MTP bursts.
+        stats.update(generated=generated, elapsed=elapsed, ttft=ttft,
+                     tps=average_tg(generated, elapsed, ttft) or 0)
         if t == 34:
             thinking = True
         elif t == 35:

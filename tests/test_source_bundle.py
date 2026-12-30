@@ -23,6 +23,9 @@ class SourceBundleTests(TestCase):
             with ZipFile(dest) as bundle:
                 paths = set(bundle.namelist())
                 self.assertEqual(len(paths), len(bundle.namelist()))
+                for launcher in ("doit.cmd", "run.sh", "run.ps1"):
+                    self.assertIn(f"doit/{launcher}", paths)
+                self.assertIn(b"\r\n", bundle.read("doit/doit.cmd"))
                 for profile in ("nano", "flash"):
                     name = f"doit/doit_dt/{profile}_pq_books.json"
                     self.assertEqual(set(json.loads(bundle.read(name))), {"0", "1"})

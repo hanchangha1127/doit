@@ -68,7 +68,7 @@ python verify_quant.py --bits 3 --model-dir ../NemoChonk-Nano-95B-A7B-Preview-DT
 python server.py --model-dir ../NemoChonk-Nano-95B-A7B-Preview-DT-Q3 --model doit-nano-q3
 ```
 
-The server discovers sibling folders ending in `-DT-Native`, `-DT-Q3`, `-DT-Q2` and `-DT-Q1`. Select a model in Chat or Monitor. Use its active ID from `/v1/models` in API calls. Changing models releases the previous worker. All three v2 profiles pass the same four short greedy chat checks with MTP3, including switching the draft KV cache through 16, 8, 4 and back to 16 bits. The checks cover a Korean city name, addition, an English city name and a Python function.
+The server discovers sibling folders ending in `-DT-Native`, `-DT-Q3`, `-DT-Q2` and `-DT-Q1`. The `--model` flag only preselects a profile. Confirm **Load model** in Chat or Monitor. Use its active ID from `/v1/models` in API calls. Changing models releases the previous worker. All three v2 profiles pass the same four short greedy chat checks with MTP3, including switching the draft KV cache through 16, 8, 4 and back to 16 bits. The checks cover a Korean city name, addition, an English city name and a Python function.
 
 ## MTP cache
 

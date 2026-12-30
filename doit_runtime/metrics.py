@@ -7,6 +7,12 @@ import sys
 import threading
 
 
+def average_tg(generated, elapsed, ttft):
+    """Throughput over all committed token intervals, excluding prompt and first-token time."""
+    seconds = elapsed - ttft
+    return (generated - 1) / seconds if generated > 1 and seconds > 0 else None
+
+
 class Value(c.Structure):
     _fields_ = [("status", c.c_uint32), ("value", c.c_double)]
 

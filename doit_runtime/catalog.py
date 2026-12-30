@@ -66,7 +66,7 @@ def inspect_set(folder, model, expert_dir=None):
     return Installation(model, label, size, folder, expert_dir or folder)
 
 
-def discover(folder, expert_dir=None, flash_dir=None):
+def discover(folder, expert_dir=None, flash_dir=None, *, allow_empty=False):
     paths = {}
     # A custom directory can hold a renamed installation. Also discover its sibling.
     for model, (prefix, _, _, arch) in PROFILES.items():
@@ -82,6 +82,6 @@ def discover(folder, expert_dir=None, flash_dir=None):
             except (ValueError, KeyError, OSError) as exc:
                 if p == default:
                     print(f"Skipping {model}: {exc}", flush=True)
-    if not paths:
+    if not paths and not allow_empty:
         raise ValueError("No complete, valid local DT installation found")
     return paths
